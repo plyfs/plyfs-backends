@@ -2,6 +2,14 @@
 
 All notable changes for the Wave-1 open-source release and core VFS runtime are documented here.
 
+## [0.1.1-rc.1] - 2026-11-29 (`M2.3` Pre-release Snapshot)
+
+### Added
+- **RC / Draft Release Gate**: Pre-release tags (`v*-rc.*` / `v*-beta.*`) automatically publish GitHub Pre-releases, while stable tags (`vX.Y.Z`) stage Draft Releases for post-verification promotion.
+- **Linux Multi-Distro & Alpine `musl` Packaging**: Added `packaging/linux/nfpm.yaml.in` and `tools/posix/build_linux_packages.sh` to emit `.deb`, `.rpm`, and `.apk` alongside `glibc` and `musl` `.tar.gz` archives.
+- **Windows Inno Setup `.exe` Installer**: Added `packaging/windows/plyfs-setup.iss` and `packaging/windows/download-gpl-plugins.ps1` for wizard-guided `PATH`, Explorer context menu registration, optional `PlyFS` Windows Service, and SHA-256-verified optional GPL plugin downloads.
+- **Automated `windows-full-gpl` Release CI**: Connected `windows-full-gpl` (`UNIONFS_ENABLE_ARCFMT=OFF`) in `.github/workflows/release.yml`, plus vertical SEO pages on `plyfs.github.io`.
+
 ## [0.1.0] - 2026-11-29 (Open-Source Wave-1 Release)
 
 ### Added
