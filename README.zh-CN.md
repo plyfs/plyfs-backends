@@ -1,6 +1,6 @@
 # plyfs-backends（中文文档）
 
-> 面向 `plyfs` 的纯 MIT 跨平台文件系统、磁盘镜像与远程块引擎合集
+> 面向 `plyfs` 的全平台多文件系统 VFS 与压缩包 / 磁盘镜像免解压解析引擎合集（纯 MIT）
 
 [English](README.md) | [安全策略](SECURITY.md) | [贡献指南](CONTRIBUTING.md) | [更新日志](CHANGELOG.md)
 

@@ -1,6 +1,6 @@
 # plyfs-backends
 
-> Pure-MIT Cross-Platform Filesystem, Container & Remote Block Engines for `plyfs`
+> Cross-Platform Multi-FS VFS & Zero-Extraction Archive / Disk-Image / Remote Block Engines for `plyfs` (Pure MIT)
 
 [中文文档](README.zh-CN.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
