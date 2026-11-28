@@ -1,0 +1,30 @@
+name: plyfs-backends-ci
+on: [push, pull_request]
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout plyfs dependency
+        uses: actions/checkout@v4
+        with:
+          repository: plyfs/plyfs
+          path: deps/plyfs
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build zlib1g-dev
+      - name: Build & install plyfs
+        run: |
+          GEN="Unix Makefiles"; if command -v ninja >/dev/null 2>&1; then GEN="Ninja"; fi
+          cmake -G "$GEN" -S deps/plyfs -B /tmp/bld-plyfs -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_PREFIX=/tmp/stg
+          cmake --build /tmp/bld-plyfs --parallel
+          cmake --install /tmp/bld-plyfs
+      - name: Build & test plyfs-backends
+        run: |
+          GEN="Unix Makefiles"; if command -v ninja >/dev/null 2>&1; then GEN="Ninja"; fi
+          cmake -G "$GEN" -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/tmp/stg -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build build --parallel
+          DYLD_LIBRARY_PATH=/tmp/stg/lib LD_LIBRARY_PATH=/tmp/stg/lib ctest --test-dir build --output-on-failure
