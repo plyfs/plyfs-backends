@@ -65,7 +65,7 @@ public:
     bool is_streaming_mode() const noexcept;
     const std::string &engine_name() const noexcept;
     const std::string &last_error() const noexcept;
-    const std::string &advisory_note() const noexcept;
+    std::string advisory_note() const;
     size_t entry_count() const noexcept;
 
 private:

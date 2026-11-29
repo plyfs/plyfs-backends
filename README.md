@@ -43,7 +43,9 @@
 
 > **Chained mounts work out of the box**: e.g., `HTTPS Range -> QCOW2 -> GPT -> Ext2` or `Compressed DMG -> GPT -> APFS`, unified by `common/posix_image_factory.cpp`.
 
-## Build Against Installed `plyfs`
+## Build Against Installed `plyfs` (Linux / macOS)
+
+> Standalone `plyfs-backends` builds target POSIX hosts (Linux/macOS); on Windows, backends are built as part of the full Windows runtime (`CMakeLists.runtime.txt` in `plyfs`).
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/usr/local
@@ -56,7 +58,7 @@ ctest --test-dir build --output-on-failure
 This repo bundles [`assets/demo-qcow2-iso.qcow2`](assets/demo-qcow2-iso.qcow2) (`QCOW2 v3 -> GPT -> ISO9660`). With the [`plyfs`](https://github.com/plyfs/plyfs/releases) runtime installed (`irm https://plyfs.github.io/install.ps1 | iex` or `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs` on Windows, `curl -fsSL https://plyfs.github.io/install.sh | sh` on Linux):
 
 ```bash
-plyfs inspect assets/demo-qcow2-iso.qcow2
+plyfs inspect assets/demo-qcow2-iso.qcow2                       # Windows (zero driver needed)
 plyfs mount assets/demo-qcow2-iso.qcow2#part=1 /tmp/plyfs-mnt   # Linux FUSE3
 ```
 

@@ -266,8 +266,18 @@ bool SquashFSBackend::build_index() {
             bool is_dir = sqfs_dentry_is_dir(&entry);
             sqfs_inode_id iid = sqfs_dentry_inode(&entry);
 
-            // 构建路径
-            std::wstring wname(name, name + strlen(name));
+            // 构建路径（按 UTF-8 解码，避免中文/日文/韩文等非 ASCII 文件名损坏）
+            std::wstring wname;
+            const int nbytes = static_cast<int>(strlen(name));
+            if (nbytes > 0) {
+                const int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, nbytes, nullptr, 0);
+                if (wlen > 0) {
+                    wname.resize(static_cast<size_t>(wlen));
+                    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, nbytes, wname.data(), wlen);
+                } else {
+                    wname.assign(name, name + nbytes);
+                }
+            }
             std::wstring full = cur.path.empty() ? wname : cur.path + L"/" + wname;
 
             // 添加条目到索引
@@ -339,7 +349,7 @@ int SquashFSBackend::open(const std::wstring &path, FileHandle *out, bool) {
 
     auto it = entries_.find(np);
     if (it == entries_.end()) return ENOENT;
-    if (it->second.is_directory) return EIO;
+    if (it->second.is_directory) return EISDIR;
 
     std::wstring *stored = new std::wstring(np);
     *out = (FileHandle)stored;
@@ -350,13 +360,19 @@ int SquashFSBackend::read(FileHandle fh, void *buf, size_t size,
                           uint64_t offset, size_t *bytes_read)
 {
     struct sqfs *fs = (struct sqfs *)sqfs_;
-    if (!fh || !buf || !bytes_read || !fs) return EIO;
+    if (!fh || !bytes_read || !fs || (size > 0 && !buf)) return EIO;
     auto *path = (std::wstring *)fh;
 
     // 查找文件 inode
     auto it = entries_.find(*path);
     if (it == entries_.end()) return ENOENT;
+    if (size == 0 || offset >= it->second.size) {
+        *bytes_read = 0;
+        return 0;
+    }
 
+    // libsquash 内部 cache 在非 SQFS_MULTITHREADED 构建下非线程安全，必须串行保护
+    std::lock_guard<std::mutex> lk(sqfs_mu_);
     sqfs_inode inode;
     sqfs_inode_id iid = (sqfs_inode_id)it->second.inode_number;
     sqfs_err err = sqfs_inode_get(fs, &inode, iid);

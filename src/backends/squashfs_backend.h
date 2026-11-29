@@ -82,6 +82,7 @@ private:
     std::wstring image_path_;
     HANDLE file_handle_ = INVALID_HANDLE_VALUE;
     struct sqfs *sqfs_ = nullptr;
+    mutable std::mutex sqfs_mu_;
     BackendSnapshotEvidence initial_evidence_{};
 
     // 打开文件

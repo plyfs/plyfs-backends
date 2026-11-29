@@ -648,6 +648,7 @@ private:
                 if (rc == Z_STREAM_END) {
                     if (codec == StreamCodec::Gzip && (zs.avail_in > 0 || in_pos < stream_size)) {
                         need_member_reset = true;
+                        if (produced == 0) continue;
                     } else {
                         eof = true;
                     }
@@ -772,6 +773,7 @@ private:
                 if (rc == BZ_STREAM_END) {
                     if (bz.avail_in > 0 || in_pos < stream_size) {
                         need_member_reset = true;
+                        if (produced == 0) continue;
                     } else {
                         eof = true;
                     }
@@ -2184,9 +2186,8 @@ const std::string &ArchiveBasicBackend::last_error() const noexcept {
     return impl_ ? impl_->error : kEmpty;
 }
 
-const std::string &ArchiveBasicBackend::advisory_note() const noexcept {
-    static const std::string kEmpty;
-    if (!impl_) return kEmpty;
+std::string ArchiveBasicBackend::advisory_note() const {
+    if (!impl_) return {};
     std::lock_guard<std::mutex> lk(impl_->advisory_mu);
     return impl_->advisory_note;
 }
