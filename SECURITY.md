@@ -24,12 +24,12 @@
   - Expected vs. actual behavior and crash/sanitizer trace if available.
 - We aim to acknowledge reports within **3 business days** and provide remediation or mitigation guidance before coordinated disclosure.
 
-## Code signing policy
+## Code signing & Release verification policy
 
-Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org). *(Onboarding in progress: this policy governs upcoming signed Windows releases once SignPath Foundation enrollment is active; current `v0.1.1` builds include `.sha256` verification sidecars.)*
+Current Windows release binaries and installers are built publicly via GitHub Actions (`.github/workflows/release.yml`) from tagged commits and published with `.sha256` checksum sidecars. **Windows binaries are currently unsigned** (so Windows SmartScreen may display an "Unknown publisher" prompt on first run); you can verify the `.sha256` sidecars against the public workflow logs or build directly from source. Once the project gains broader community visibility, we plan to reapply for free OSS code signing.
 
 - **Team roles**:
   - **Committers and reviewers**: [PlyFS Owners / Members](https://github.com/orgs/plyfs/people) (`@nieyuanhong`)
   - **Approvers**: [PlyFS Owners](https://github.com/orgs/plyfs/people?query=role%3Aowner) (`@nieyuanhong`)
-- **Signing scope**: Only pure-MIT builds produced automatically from tagged commits in [`plyfs/plyfs`](https://github.com/plyfs/plyfs) via `.github/workflows/release.yml` with explicit approver confirmation are eligible. Optional copyleft plugins (`plyfs-plugins-gpl`) and upstream third-party binaries are excluded.
-- **Privacy policy**: This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it (for example, explicit `http(s)://` remote image URLs passed to `plyfs`, or opting into `download-gpl-plugins.ps1` during installation).
+- **Future signing scope**: Only pure-MIT builds produced automatically from tagged commits in [`plyfs/plyfs`](https://github.com/plyfs/plyfs) via `.github/workflows/release.yml` with explicit approver confirmation will be eligible. Optional copyleft plugins (`plyfs-plugins-gpl`) and upstream third-party binaries are excluded.
+- **Privacy policy**: This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it (for example, explicit `http(s)://` remote image URLs passed to `plyfs`, or opting into `download-gpl-plugins.ps1` / `install-driver-prereq.ps1` during installation).

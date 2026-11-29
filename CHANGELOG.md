@@ -2,6 +2,20 @@
 
 All notable changes for the Wave-1 open-source release and core VFS runtime are documented here.
 
+## [0.1.2-rc1] - 2026-11-29 (`M2.4` Streaming Archives, East Asian Encoding & Installer Polish)
+
+### Added
+- **Unbounded O(1)-RAM Streaming in Pure-MIT `archive-basic`**: Removed the 256 MiB hard caps on `.tar.{gz,zst,xz,bz2}` and compressed ZIP (`Deflate`/`BZip2`/`Zstd`). Archives `<= 64 MiB` stay fast in RAM; larger compressed TAR streams seamlessly switch to a stateful forward streaming cursor + 16 MiB bounded small-file LRU with zero temp-disk extraction and instant non-TAR rejection.
+- **East Asian ZIP Filename Compatibility**: Added strict UTF-8 → `CP_ACP` / codepage fallback (GBK CP936, Shift-JIS CP932, CP949) and Info-ZIP `0x7075` Unicode Path Extra Field decoding with CRC32 validation.
+- **Soft Format Performance Advisories**: Added one-time `stderr` guidance with ready-to-copy conversion commands (`mksquashfs`, `mkfs.erofs`, `mkdwarfs`, `7z a -tzip -mx=0`, `tar -cf`) for large compressed streams and solid archives.
+- **Opt-In Driver Prerequisite Installer**: Added `packaging/windows/install-driver-prereq.ps1` and opt-in SHA-256-verified online install tasks for official WinFsp / Dokany 2 MSIs in `plyfs-setup.iss`, plus WinFsp/Dokany detection and `winget` hints in `plyfs doctor`.
+- **4-Language Documentation (`EN / ZH / JA / KO`)**: Added `README.ja.md` and `README.ko.md` with archive performance expectations and format guidance across all four languages.
+
+### Fixed
+- Fixed `plyfs inspect` recommended mount command prefix (`plyfs mount` instead of legacy `fastfsctl mount`).
+- Fixed `download-gpl-plugins.ps1` to install the matching SHA-256-verified `full-gpl` bundle so optional GPL/LGPL plugins and `plugins.manifest` activate cleanly together.
+- Updated `SECURITY.md`, website, and READMEs to reflect unsigned public GitHub Actions builds with `.sha256` sidecars accurately.
+
 ## [0.1.1] - 2026-11-29 (`M2.3` Standard Installers & Multi-Distro Release)
 
 ### Added

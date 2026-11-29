@@ -20,12 +20,16 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <bzlib.h>
+#include <lzma.h>
 #include <zlib.h>
+#include <zstd.h>
 
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <climits>
+#include <cstdio>
 #include <cstring>
 #include <cwctype>
 #include <limits>
@@ -46,8 +50,60 @@ constexpr size_t kMaxCentralDirBytes = 64u * 1024u * 1024u;
 constexpr size_t kMaxDeflateCacheEntryBytes = 8u * 1024u * 1024u;
 constexpr size_t kMaxDeflateCacheTotalBytes = 16u * 1024u * 1024u;
 constexpr size_t kMaxZipCompressedEntryCacheBytes = 32u * 1024u * 1024u;
-constexpr uint64_t kMaxStreamingInflateBytes = 256ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMemTarThresholdBytes = 64ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kSoftWarnCompressedTarBytes = 16ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxLzmaDecoderMemBytes = 64ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kEpochDiff100Ns = 116444736000000000ULL;
+
+bool pread_handle_exact(HANDLE file,
+                        uint64_t file_size,
+                        uint64_t offset,
+                        void *buf,
+                        size_t size) noexcept {
+    if (size == 0) return true;
+    if (file == INVALID_HANDLE_VALUE || offset > file_size || size > file_size - offset)
+        return false;
+
+    uint8_t *dst = static_cast<uint8_t *>(buf);
+    size_t done = 0;
+    while (done < size) {
+        const uint64_t cur = offset + done;
+        const size_t rem = size - done;
+        const DWORD to_read = static_cast<DWORD>(
+            std::min<size_t>(rem, static_cast<size_t>(1024u * 1024u)));
+        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ev) return false;
+
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(cur & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>((cur >> 32) & 0xFFFFFFFFULL);
+        ov.hEvent = ev;
+
+        DWORD rd = 0;
+        BOOL ok = ReadFile(file, dst + done, to_read, &rd, &ov);
+        if (!ok) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                ok = GetOverlappedResult(file, &ov, &rd, TRUE);
+            }
+        }
+        CloseHandle(ev);
+        if (!ok || rd == 0) return false;
+        done += static_cast<size_t>(rd);
+    }
+    return true;
+}
+
+std::string make_conversion_advice(const char *reason) {
+    return std::string(reason) +
+        " Recommended random-access conversion commands: "
+        "\"mksquashfs <dir> out.squashfs -comp zstd\", "
+        "\"mkfs.erofs -zlz4hc out.erofs <dir>\", "
+        "\"mkdwarfs -i <dir> -o out.dwarfs\" (Full-GPL), "
+        "\"7z a -tzip -mx=0 out.zip <dir>\" (Store ZIP), or "
+        "\"tar -cf out.tar -C <dir> .\". "
+        "(Indexed random-read support for selected solid archive formats is under active development.)";
+}
 
 inline uint16_t rd16_le(const uint8_t *p) noexcept {
     return static_cast<uint16_t>(p[0]) |
@@ -97,40 +153,32 @@ std::wstring to_lower_ascii_and_unicode(const std::wstring &s) {
     return out;
 }
 
-std::wstring decode_archive_bytes_to_wide(const char *bytes, size_t len, bool force_utf8) {
-    if (!bytes || len == 0) return {};
-    const int n = static_cast<int>(std::min<size_t>(len, static_cast<size_t>(INT_MAX)));
-    if (force_utf8) {
-        int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, n, nullptr, 0);
+std::wstring decode_with_windows_codepage(const char *bytes, int n, UINT cp) {
+    if (!bytes || n <= 0) return {};
+    if (cp != CP_UTF8 && cp != CP_ACP && !IsValidCodePage(cp)) return {};
+    if (cp == CP_UTF8 || cp == 932 || cp == 936 || cp == 949 || cp == 950 || cp == CP_ACP) {
+        const int wlen = MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, bytes, n, nullptr, 0);
         if (wlen > 0) {
             std::wstring out(static_cast<size_t>(wlen), L'\0');
-            MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, n, out.data(), wlen);
+            MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, bytes, n, out.data(), wlen);
             return out;
         }
-        // Fallback if malformed UTF-8 appears in an archive claiming flag bit 11
-        wlen = MultiByteToWideChar(CP_ACP, 0, bytes, n, nullptr, 0);
-        if (wlen > 0) {
-            std::wstring out(static_cast<size_t>(wlen), L'\0');
-            MultiByteToWideChar(CP_ACP, 0, bytes, n, out.data(), wlen);
-            return out;
-        }
-        return {};
+        if (cp == CP_UTF8) return {};
     }
-
-    // Standard entry without UTF-8 flag: try strict UTF-8 first, then CP_ACP.
-    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, n, nullptr, 0);
+    const int wlen = MultiByteToWideChar(cp, 0, bytes, n, nullptr, 0);
     if (wlen > 0) {
         std::wstring out(static_cast<size_t>(wlen), L'\0');
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, n, out.data(), wlen);
-        return out;
-    }
-    wlen = MultiByteToWideChar(CP_ACP, 0, bytes, n, nullptr, 0);
-    if (wlen > 0) {
-        std::wstring out(static_cast<size_t>(wlen), L'\0');
-        MultiByteToWideChar(CP_ACP, 0, bytes, n, out.data(), wlen);
+        MultiByteToWideChar(cp, 0, bytes, n, out.data(), wlen);
         return out;
     }
     return {};
+}
+
+std::wstring decode_archive_bytes_to_wide(const char *bytes,
+                                          size_t len,
+                                          bool force_utf8,
+                                          uint32_t fallback_codepage = 0) {
+    return archive_basic::decode_entry_name(bytes, len, force_utf8, fallback_codepage);
 }
 
 bool is_reserved_windows_segment(const std::wstring &seg) noexcept {
@@ -337,7 +385,437 @@ private:
     bool active_;
 };
 
+class Bz2Guard {
+public:
+    explicit Bz2Guard(bz_stream *bz) noexcept : bz_(bz), active_(false) {}
+    void activate() noexcept { active_ = true; }
+    void deactivate() noexcept { active_ = false; }
+    ~Bz2Guard() {
+        if (active_ && bz_) BZ2_bzDecompressEnd(bz_);
+    }
+    Bz2Guard(const Bz2Guard &) = delete;
+    Bz2Guard &operator=(const Bz2Guard &) = delete;
+private:
+    bz_stream *bz_;
+    bool active_;
+};
+
+enum class StreamCodec : uint8_t {
+    None = 0,
+    Gzip = 1,
+    Zstd = 2,
+    Xz = 3,
+    Bzip2 = 4,
+    RawDeflate = 5,
+};
+
+// O(1) 内存、零临时落盘的有界流式解压读取器（服务压缩 TAR 与超大 ZIP 条目游标）
+struct BoundedStreamReader {
+    HANDLE file = INVALID_HANDLE_VALUE;
+    uint64_t file_size = 0;
+    uint64_t base_offset = 0;
+    uint64_t stream_size = 0;
+    StreamCodec codec = StreamCodec::None;
+
+    uint64_t in_pos = 0;
+    uint64_t out_pos = 0;
+    bool eof = false;
+    bool failed = false;
+    bool need_member_reset = false;
+    std::string error;
+
+    z_stream zs{};
+    bool zs_active = false;
+    ZSTD_DStream *zds = nullptr;
+    lzma_stream xz = LZMA_STREAM_INIT;
+    bool xz_active = false;
+    bz_stream bz{};
+    bool bz_active = false;
+
+    std::vector<uint8_t> in_chunk;
+    ZSTD_inBuffer zin{nullptr, 0, 0};
+    std::vector<uint8_t> pending;
+    size_t pending_off = 0;
+
+    BoundedStreamReader() = default;
+    ~BoundedStreamReader() { cleanup(); }
+
+    BoundedStreamReader(const BoundedStreamReader &) = delete;
+    BoundedStreamReader &operator=(const BoundedStreamReader &) = delete;
+
+    bool initialized() const noexcept { return codec != StreamCodec::None && file != INVALID_HANDLE_VALUE; }
+
+    void cleanup() noexcept {
+        if (zs_active) {
+            inflateEnd(&zs);
+            zs_active = false;
+        }
+        std::memset(&zs, 0, sizeof(zs));
+        if (zds) {
+            ZSTD_freeDStream(zds);
+            zds = nullptr;
+        }
+        if (xz_active) {
+            lzma_end(&xz);
+            xz_active = false;
+        }
+        xz = LZMA_STREAM_INIT;
+        if (bz_active) {
+            BZ2_bzDecompressEnd(&bz);
+            bz_active = false;
+        }
+        std::memset(&bz, 0, sizeof(bz));
+        zin = ZSTD_inBuffer{nullptr, 0, 0};
+        pending.clear();
+        pending_off = 0;
+        need_member_reset = false;
+    }
+
+    bool init(HANDLE h, uint64_t fsz, uint64_t base_off, uint64_t comp_len, StreamCodec c) {
+        cleanup();
+        file = h;
+        file_size = fsz;
+        base_offset = base_off;
+        stream_size = comp_len;
+        codec = c;
+        return reset();
+    }
+
+    bool reset() {
+        cleanup();
+        in_pos = 0;
+        out_pos = 0;
+        eof = false;
+        failed = false;
+        error.clear();
+        if (in_chunk.size() != 65536u) in_chunk.resize(65536u);
+
+        switch (codec) {
+        case StreamCodec::Gzip:
+            if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) {
+                failed = true;
+                error = "failed to initialize gzip decoder";
+                return false;
+            }
+            zs_active = true;
+            return true;
+        case StreamCodec::RawDeflate:
+            if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
+                failed = true;
+                error = "failed to initialize raw deflate decoder";
+                return false;
+            }
+            zs_active = true;
+            return true;
+        case StreamCodec::Zstd:
+            zds = ZSTD_createDStream();
+            if (!zds) {
+                failed = true;
+                error = "failed to create zstd decoder";
+                return false;
+            }
+            return true;
+        case StreamCodec::Xz:
+            xz = LZMA_STREAM_INIT;
+            if (lzma_stream_decoder(&xz, kMaxLzmaDecoderMemBytes, LZMA_CONCATENATED) != LZMA_OK) {
+                failed = true;
+                error = "failed to initialize xz decoder";
+                return false;
+            }
+            xz_active = true;
+            return true;
+        case StreamCodec::Bzip2:
+            if (BZ2_bzDecompressInit(&bz, 0, 0) != BZ_OK) {
+                failed = true;
+                error = "failed to initialize bzip2 decoder";
+                return false;
+            }
+            bz_active = true;
+            return true;
+        default:
+            failed = true;
+            error = "unsupported stream codec";
+            return false;
+        }
+    }
+
+    size_t read_some(uint8_t *dst, size_t max_bytes) {
+        if (max_bytes == 0) return 0;
+        while (pending_off >= pending.size()) {
+            if (eof || failed) return 0;
+            if (!produce_chunk()) return 0;
+        }
+        const size_t avail = pending.size() - pending_off;
+        const size_t take = std::min(avail, max_bytes);
+        if (take > 0) {
+            std::memcpy(dst, pending.data() + pending_off, take);
+            pending_off += take;
+            out_pos += take;
+        }
+        return take;
+    }
+
+    bool read_exact(void *dst, size_t len) {
+        uint8_t *p = static_cast<uint8_t *>(dst);
+        size_t done = 0;
+        while (done < len) {
+            const size_t n = read_some(p + done, len - done);
+            if (n == 0) return false;
+            done += n;
+        }
+        return true;
+    }
+
+    bool skip_exact(uint64_t len) {
+        uint64_t rem = len;
+        while (rem > 0) {
+            if (pending_off < pending.size()) {
+                const size_t avail = pending.size() - pending_off;
+                const size_t take = static_cast<size_t>(std::min<uint64_t>(avail, rem));
+                pending_off += take;
+                out_pos += take;
+                rem -= take;
+                continue;
+            }
+            if (eof || failed) return false;
+            if (!produce_chunk()) return false;
+        }
+        return true;
+    }
+
+private:
+    bool refill_in_window(uint8_t **ptr_io, size_t *avail_io, size_t min_want) {
+        if (*avail_io >= min_want || in_pos >= stream_size) return true;
+        const size_t rem = *avail_io;
+        if (rem > 0 && *ptr_io != in_chunk.data()) {
+            std::memmove(in_chunk.data(), *ptr_io, rem);
+        }
+        const size_t take = static_cast<size_t>(
+            std::min<uint64_t>(in_chunk.size() - rem, stream_size - in_pos));
+        if (take > 0 && !pread_handle_exact(file, file_size, base_offset + in_pos, in_chunk.data() + rem, take)) {
+            failed = true;
+            error = "failed to read compressed archive stream";
+            return false;
+        }
+        in_pos += take;
+        *ptr_io = in_chunk.data();
+        *avail_io = rem + take;
+        return true;
+    }
+
+    bool produce_chunk() {
+        pending.clear();
+        pending_off = 0;
+        uint8_t out_chunk[65536];
+
+        while (!eof && !failed) {
+            if (codec == StreamCodec::Gzip || codec == StreamCodec::RawDeflate) {
+                if (need_member_reset) {
+                    uint8_t *p = zs.next_in;
+                    size_t av = zs.avail_in;
+                    if (!refill_in_window(&p, &av, 2)) return false;
+                    zs.next_in = p;
+                    zs.avail_in = static_cast<uInt>(av);
+                    if (codec == StreamCodec::Gzip && av >= 2 && p[0] == 0x1Fu && p[1] == 0x8Bu) {
+                        if (inflateReset2(&zs, 16 + MAX_WBITS) != Z_OK) {
+                            failed = true;
+                            error = "failed to reset gzip stream decoder";
+                            return false;
+                        }
+                        need_member_reset = false;
+                    } else {
+                        eof = true;
+                        return false;
+                    }
+                }
+                if (zs.avail_in == 0 && in_pos < stream_size) {
+                    const size_t take = static_cast<size_t>(
+                        std::min<uint64_t>(in_chunk.size(), stream_size - in_pos));
+                    if (!pread_handle_exact(file, file_size, base_offset + in_pos, in_chunk.data(), take)) {
+                        failed = true;
+                        error = "failed to read deflate/gzip stream";
+                        return false;
+                    }
+                    in_pos += take;
+                    zs.next_in = in_chunk.data();
+                    zs.avail_in = static_cast<uInt>(take);
+                }
+                zs.next_out = out_chunk;
+                zs.avail_out = static_cast<uInt>(sizeof(out_chunk));
+                const int rc = inflate(&zs, Z_NO_FLUSH);
+                const size_t produced = sizeof(out_chunk) - zs.avail_out;
+                if (produced > 0) pending.assign(out_chunk, out_chunk + produced);
+                if (rc == Z_STREAM_END) {
+                    if (codec == StreamCodec::Gzip && (zs.avail_in > 0 || in_pos < stream_size)) {
+                        need_member_reset = true;
+                    } else {
+                        eof = true;
+                    }
+                    return produced > 0;
+                }
+                if (rc != Z_OK && rc != Z_BUF_ERROR) {
+                    failed = true;
+                    error = "malformed gzip/deflate stream";
+                    return false;
+                }
+                if (produced > 0) return true;
+                if (zs.avail_in == 0 && in_pos >= stream_size) {
+                    failed = true;
+                    error = "truncated gzip/deflate stream";
+                    return false;
+                }
+            } else if (codec == StreamCodec::Zstd) {
+                if (zin.pos >= zin.size && in_pos < stream_size) {
+                    const size_t take = static_cast<size_t>(
+                        std::min<uint64_t>(in_chunk.size(), stream_size - in_pos));
+                    if (!pread_handle_exact(file, file_size, base_offset + in_pos, in_chunk.data(), take)) {
+                        failed = true;
+                        error = "failed to read zstd stream";
+                        return false;
+                    }
+                    in_pos += take;
+                    zin = ZSTD_inBuffer{in_chunk.data(), take, 0};
+                }
+                ZSTD_outBuffer zout{out_chunk, sizeof(out_chunk), 0};
+                const size_t rc = ZSTD_decompressStream(zds, &zout, &zin);
+                if (ZSTD_isError(rc)) {
+                    failed = true;
+                    error = "malformed zstd stream";
+                    return false;
+                }
+                if (zout.pos > 0) pending.assign(out_chunk, out_chunk + zout.pos);
+                if (rc == 0 && zin.pos >= zin.size && in_pos >= stream_size) {
+                    eof = true;
+                    return zout.pos > 0;
+                }
+                if (zout.pos > 0) return true;
+                if (zin.pos >= zin.size && in_pos >= stream_size) {
+                    failed = true;
+                    error = "truncated zstd stream";
+                    return false;
+                }
+            } else if (codec == StreamCodec::Xz) {
+                if (xz.avail_in == 0 && in_pos < stream_size) {
+                    const size_t take = static_cast<size_t>(
+                        std::min<uint64_t>(in_chunk.size(), stream_size - in_pos));
+                    if (!pread_handle_exact(file, file_size, base_offset + in_pos, in_chunk.data(), take)) {
+                        failed = true;
+                        error = "failed to read xz stream";
+                        return false;
+                    }
+                    in_pos += take;
+                    xz.next_in = in_chunk.data();
+                    xz.avail_in = take;
+                }
+                const lzma_action action =
+                    (in_pos >= stream_size && xz.avail_in == 0) ? LZMA_FINISH : LZMA_RUN;
+                xz.next_out = out_chunk;
+                xz.avail_out = sizeof(out_chunk);
+                const lzma_ret rc = lzma_code(&xz, action);
+                const size_t produced = sizeof(out_chunk) - xz.avail_out;
+                if (produced > 0) pending.assign(out_chunk, out_chunk + produced);
+                if (rc == LZMA_STREAM_END) {
+                    eof = true;
+                    return produced > 0;
+                }
+                if (rc != LZMA_OK && rc != LZMA_BUF_ERROR) {
+                    failed = true;
+                    error = "malformed xz stream";
+                    return false;
+                }
+                if (produced > 0) return true;
+                if (xz.avail_in == 0 && in_pos >= stream_size && action == LZMA_FINISH) {
+                    failed = true;
+                    error = "truncated xz stream";
+                    return false;
+                }
+            } else if (codec == StreamCodec::Bzip2) {
+                if (need_member_reset) {
+                    uint8_t *p = reinterpret_cast<uint8_t *>(bz.next_in);
+                    size_t av = bz.avail_in;
+                    if (!refill_in_window(&p, &av, 3)) return false;
+                    if (av >= 3 && p[0] == 'B' && p[1] == 'Z' && p[2] == 'h') {
+                        BZ2_bzDecompressEnd(&bz);
+                        bz_active = false;
+                        std::memset(&bz, 0, sizeof(bz));
+                        if (BZ2_bzDecompressInit(&bz, 0, 0) != BZ_OK) {
+                            failed = true;
+                            error = "failed to reinitialize bzip2 decoder";
+                            return false;
+                        }
+                        bz_active = true;
+                        bz.next_in = reinterpret_cast<char *>(p);
+                        bz.avail_in = static_cast<unsigned int>(av);
+                        need_member_reset = false;
+                    } else {
+                        eof = true;
+                        return false;
+                    }
+                }
+                if (bz.avail_in == 0 && in_pos < stream_size) {
+                    const size_t take = static_cast<size_t>(
+                        std::min<uint64_t>(in_chunk.size(), stream_size - in_pos));
+                    if (!pread_handle_exact(file, file_size, base_offset + in_pos, in_chunk.data(), take)) {
+                        failed = true;
+                        error = "failed to read bzip2 stream";
+                        return false;
+                    }
+                    in_pos += take;
+                    bz.next_in = reinterpret_cast<char *>(in_chunk.data());
+                    bz.avail_in = static_cast<unsigned int>(take);
+                }
+                bz.next_out = reinterpret_cast<char *>(out_chunk);
+                bz.avail_out = static_cast<unsigned int>(sizeof(out_chunk));
+                const int rc = BZ2_bzDecompress(&bz);
+                const size_t produced = sizeof(out_chunk) - bz.avail_out;
+                if (produced > 0) pending.assign(out_chunk, out_chunk + produced);
+                if (rc == BZ_STREAM_END) {
+                    if (bz.avail_in > 0 || in_pos < stream_size) {
+                        need_member_reset = true;
+                    } else {
+                        eof = true;
+                    }
+                    return produced > 0;
+                }
+                if (rc != BZ_OK) {
+                    failed = true;
+                    error = "malformed bzip2 stream";
+                    return false;
+                }
+                if (produced > 0) return true;
+                if (bz.avail_in == 0 && in_pos >= stream_size) {
+                    failed = true;
+                    error = "truncated bzip2 stream";
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+};
+
 } // namespace
+
+std::wstring decode_entry_name(const char *bytes,
+                               size_t len,
+                               bool force_utf8,
+                               uint32_t fallback_codepage) {
+    if (!bytes || len == 0) return {};
+    const int n = static_cast<int>(std::min<size_t>(len, static_cast<size_t>(INT_MAX)));
+    (void)force_utf8;
+
+    std::wstring utf8_out = decode_with_windows_codepage(bytes, n, CP_UTF8);
+    if (!utf8_out.empty()) return utf8_out;
+
+    const UINT cp = (fallback_codepage != 0) ? static_cast<UINT>(fallback_codepage) : CP_ACP;
+    std::wstring cp_out = decode_with_windows_codepage(bytes, n, cp);
+    if (!cp_out.empty()) return cp_out;
+
+    if (cp != CP_ACP) {
+        return decode_with_windows_codepage(bytes, n, CP_ACP);
+    }
+    return {};
+}
 
 struct ArchiveBasicBackend::Impl {
     // 底层文件句柄（原生 ZIP/TAR 使用 OVERLAPPED 无锁并发预读）
@@ -346,12 +824,28 @@ struct ArchiveBasicBackend::Impl {
     uint64_t root_mtime_ft = 0;
 
     bool loaded = false;
+    bool streaming_mode = false;
     std::string engine;
     std::string error;
+    std::string advisory_note;
+
+    enum class TarReadMode : uint8_t {
+        Disk = 0,
+        MemoryBuffer = 1,
+        CompressedStream = 2,
+    };
+
+    std::vector<uint8_t> mem_tar;
+    TarReadMode tar_mode = TarReadMode::Disk;
+    StreamCodec tar_comp_codec = StreamCodec::None;
+    BoundedStreamReader tar_cursor;
+
+    BoundedStreamReader zip_cursor;
+    size_t zip_cursor_node_idx = SIZE_MAX;
 
     std::vector<EntryNode> nodes; // nodes[0] 为根 "/"
 
-    // 解压内存 LRU（仅用于 <= 8 MiB ZIP Deflate 条目）
+    // 解压内存 LRU（仅用于 <= 8 MiB ZIP Deflate/BZip2/Zstd 与流式 TAR 小条目）
     struct CacheItem {
         size_t node_idx = 0;
         std::vector<uint8_t> data;
@@ -366,8 +860,10 @@ struct ArchiveBasicBackend::Impl {
     };
     std::unordered_map<FileHandle, std::unique_ptr<OpenHandle>> open_handles;
 
-    // 互斥锁：保护 LFH 惰性解析、deflate LRU 缓存、open_handles 与可选 libarchive 访问
+    // 互斥锁：保护 LFH 惰性解析、deflate LRU 缓存、open_handles、流式游标与可选 libarchive 访问
     mutable std::mutex mu;
+    mutable std::mutex advisory_mu;
+    bool advisory_emitted = false;
 
     // 可选 libarchive-13.dll 运行时回退函数指针表（不链接不强依赖）
     HMODULE la_dll = nullptr;
@@ -400,6 +896,9 @@ struct ArchiveBasicBackend::Impl {
     PFN_archive_entry_mtime fp_mtime = nullptr;
 
     ~Impl() {
+        tar_cursor.cleanup();
+        zip_cursor.cleanup();
+        mem_tar.clear();
         open_handles.clear();
         deflate_map.clear();
         deflate_lru.clear();
@@ -411,6 +910,31 @@ struct ArchiveBasicBackend::Impl {
             FreeLibrary(la_dll);
             la_dll = nullptr;
         }
+    }
+
+    void emit_advisory_once(const std::string &msg) {
+        std::lock_guard<std::mutex> lk(advisory_mu);
+        if (advisory_emitted) return;
+        advisory_emitted = true;
+        advisory_note = msg;
+        std::fprintf(stderr, "[ArchiveBasic] %s\n", msg.c_str());
+    }
+
+    void cache_small_plain_locked(size_t node_idx, std::vector<uint8_t> &&plain) {
+        if (deflate_map.find(node_idx) != deflate_map.end() ||
+            plain.size() > kMaxDeflateCacheTotalBytes) {
+            return;
+        }
+        while (deflate_cache_bytes + plain.size() > kMaxDeflateCacheTotalBytes &&
+               !deflate_lru.empty()) {
+            const auto &back = deflate_lru.back();
+            deflate_cache_bytes -= back.data.size();
+            deflate_map.erase(back.node_idx);
+            deflate_lru.pop_back();
+        }
+        deflate_cache_bytes += plain.size();
+        deflate_lru.push_front(CacheItem{node_idx, std::move(plain)});
+        deflate_map[node_idx] = deflate_lru.begin();
     }
 
     void reset_tree() {
@@ -425,38 +949,7 @@ struct ArchiveBasicBackend::Impl {
 
     // 线程安全 OVERLAPPED 并发随机预读
     bool pread_exact(uint64_t offset, void *buf, size_t size) const noexcept {
-        if (size == 0) return true;
-        if (file == INVALID_HANDLE_VALUE || offset > file_size || size > file_size - offset)
-            return false;
-
-        uint8_t *dst = static_cast<uint8_t *>(buf);
-        size_t done = 0;
-        while (done < size) {
-            const uint64_t cur = offset + done;
-            const size_t rem = size - done;
-            const DWORD to_read = static_cast<DWORD>(
-                std::min<size_t>(rem, static_cast<size_t>(1024u * 1024u)));
-            HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            if (!ev) return false;
-
-            OVERLAPPED ov{};
-            ov.Offset = static_cast<DWORD>(cur & 0xFFFFFFFFULL);
-            ov.OffsetHigh = static_cast<DWORD>((cur >> 32) & 0xFFFFFFFFULL);
-            ov.hEvent = ev;
-
-            DWORD rd = 0;
-            BOOL ok = ReadFile(file, dst + done, to_read, &rd, &ov);
-            if (!ok) {
-                const DWORD err = GetLastError();
-                if (err == ERROR_IO_PENDING) {
-                    ok = GetOverlappedResult(file, &ov, &rd, TRUE);
-                }
-            }
-            CloseHandle(ev);
-            if (!ok || rd == 0) return false;
-            done += static_cast<size_t>(rd);
-        }
-        return true;
+        return pread_handle_exact(file, file_size, offset, buf, size);
     }
 
     // 向索引树添加或更新节点（含自动合成缺失的隐式父目录）
@@ -659,8 +1152,10 @@ struct ArchiveBasicBackend::Impl {
                 return false;
             }
 
-            // 解析 ZIP64 extra field (tag 0x0001)
+            // 解析 ZIP64 extra field (tag 0x0001) 与 Info-ZIP Unicode Path (tag 0x7075)
+            const char *name_ptr = reinterpret_cast<const char *>(rec + 46);
             const uint8_t *extra = rec + 46 + name_len;
+            std::string unicode_utf8;
             size_t ep = 0;
             while (ep + 4 <= extra_len) {
                 const uint16_t tag = rd16_le(extra + ep);
@@ -681,6 +1176,14 @@ struct ArchiveBasicBackend::Impl {
                         lfh_offset = rd64_le(extra + ep + zp);
                         zp += 8;
                     }
+                } else if (tag == 0x7075u && sz >= 5) {
+                    const uint8_t version = extra[ep];
+                    const uint32_t expected_crc = rd32_le(extra + ep + 1);
+                    const uint32_t actual_crc = static_cast<uint32_t>(
+                        crc32(0L, reinterpret_cast<const Bytef *>(name_ptr), static_cast<uInt>(name_len)));
+                    if (version == 1 && expected_crc == actual_crc && sz > 5) {
+                        unicode_utf8.assign(reinterpret_cast<const char *>(extra + ep + 5), sz - 5);
+                    }
                 }
                 ep += sz;
             }
@@ -690,9 +1193,10 @@ struct ArchiveBasicBackend::Impl {
                 return false;
             }
 
-            const char *name_ptr = reinterpret_cast<const char *>(rec + 46);
             const bool utf8_flag = (flags & 0x0800u) != 0;
-            const std::wstring wname = decode_archive_bytes_to_wide(name_ptr, name_len, utf8_flag);
+            const std::wstring wname = !unicode_utf8.empty()
+                ? decode_archive_bytes_to_wide(unicode_utf8.data(), unicode_utf8.size(), true)
+                : decode_archive_bytes_to_wide(name_ptr, name_len, utf8_flag);
             std::vector<std::wstring> segs;
             bool trailing_slash = false;
             bool is_root = false;
@@ -764,8 +1268,8 @@ struct ArchiveBasicBackend::Impl {
             file_sz = node.size;
             comp_sz = node.zip_comp_size;
 
-            // 命中 LRU 解压缓存（仅 Store 无缓存直接走 OVERLAPPED；Deflate <= 8 MiB 入缓存）
-            if (method == 8) {
+            // 命中 LRU 解压缓存（Store 无缓存直接 OVERLAPPED；Deflate/BZip2/Zstd <= 8 MiB 入缓存）
+            if (method == 8 || method == 12 || method == 93) {
                 auto it = deflate_map.find(node_idx);
                 if (it != deflate_map.end()) {
                     deflate_lru.splice(deflate_lru.begin(), deflate_lru, it->second);
@@ -800,11 +1304,11 @@ struct ArchiveBasicBackend::Impl {
             return 0;
         }
 
-        if (method != 8) {
+        if (method != 8 && method != 12 && method != 93) {
             return ENOTSUP;
         }
 
-        // Deflate 小/中文件（<= 8 MiB）：一次性解压并存入有界 LRU 缓存
+        // Deflate(8) / BZip2(12) / Zstd(93) 小/中文件（<= 8 MiB）：一次性解压并存入有界 LRU 缓存
         if (file_sz <= kMaxDeflateCacheEntryBytes && comp_sz <= kMaxZipCompressedEntryCacheBytes) {
             std::vector<uint8_t> comp(static_cast<size_t>(comp_sz));
             if (!comp.empty() && !pread_exact(data_offset, comp.data(), comp.size()))
@@ -812,20 +1316,46 @@ struct ArchiveBasicBackend::Impl {
 
             std::vector<uint8_t> plain(static_cast<size_t>(file_sz));
             if (file_sz > 0) {
-                z_stream zs{};
-                if (inflateInit2(&zs, -MAX_WBITS) != Z_OK)
-                    return EIO;
-                InflateGuard guard(&zs);
-                guard.activate();
+                if (method == 8) {
+                    z_stream zs{};
+                    if (inflateInit2(&zs, -MAX_WBITS) != Z_OK)
+                        return EIO;
+                    InflateGuard guard(&zs);
+                    guard.activate();
 
-                zs.next_in = comp.empty() ? nullptr : comp.data();
-                zs.avail_in = static_cast<uInt>(comp.size());
-                zs.next_out = plain.data();
-                zs.avail_out = static_cast<uInt>(plain.size());
-                const int zrc = inflate(&zs, Z_FINISH);
-                if ((zrc != Z_STREAM_END && zrc != Z_OK) ||
-                    zs.total_out != static_cast<uLong>(file_sz)) {
-                    return EIO;
+                    zs.next_in = comp.empty() ? nullptr : comp.data();
+                    zs.avail_in = static_cast<uInt>(comp.size());
+                    zs.next_out = plain.data();
+                    zs.avail_out = static_cast<uInt>(plain.size());
+                    const int zrc = inflate(&zs, Z_FINISH);
+                    if ((zrc != Z_STREAM_END && zrc != Z_OK) ||
+                        zs.total_out != static_cast<uLong>(file_sz)) {
+                        return EIO;
+                    }
+                } else if (method == 12) {
+                    bz_stream bz{};
+                    if (BZ2_bzDecompressInit(&bz, 0, 0) != BZ_OK)
+                        return EIO;
+                    Bz2Guard guard(&bz);
+                    guard.activate();
+
+                    bz.next_in = comp.empty() ? nullptr : reinterpret_cast<char *>(comp.data());
+                    bz.avail_in = static_cast<unsigned int>(comp.size());
+                    bz.next_out = reinterpret_cast<char *>(plain.data());
+                    bz.avail_out = static_cast<unsigned int>(plain.size());
+                    const int brc = BZ2_bzDecompress(&bz);
+                    const uint64_t total_out = (static_cast<uint64_t>(bz.total_out_hi32) << 32) |
+                                               static_cast<uint64_t>(bz.total_out_lo32);
+                    if ((brc != BZ_STREAM_END && brc != BZ_OK) || total_out != file_sz) {
+                        return EIO;
+                    }
+                } else { // method == 93 (Zstd)
+                    const size_t zrc = ZSTD_decompress(
+                        plain.data(), plain.size(),
+                        comp.empty() ? nullptr : comp.data(), comp.size());
+                    if (ZSTD_isError(zrc) || zrc != plain.size()) {
+                        return EIO;
+                    }
                 }
             }
 
@@ -834,77 +1364,52 @@ struct ArchiveBasicBackend::Impl {
 
             // 插入或更新有界 LRU 缓存
             std::lock_guard<std::mutex> lk(mu);
-            if (deflate_map.find(node_idx) == deflate_map.end() &&
-                plain.size() <= kMaxDeflateCacheTotalBytes) {
-                while (deflate_cache_bytes + plain.size() > kMaxDeflateCacheTotalBytes &&
-                       !deflate_lru.empty()) {
-                    const auto &back = deflate_lru.back();
-                    deflate_cache_bytes -= back.data.size();
-                    deflate_map.erase(back.node_idx);
-                    deflate_lru.pop_back();
-                }
-                deflate_cache_bytes += plain.size();
-                deflate_lru.push_front(CacheItem{node_idx, std::move(plain)});
-                deflate_map[node_idx] = deflate_lru.begin();
-            }
+            cache_small_plain_locked(node_idx, std::move(plain));
             return 0;
         }
 
-        // Deflate 大文件（> 8 MiB）：流式 inflate，按块跳过 offset 并产出 [offset, offset + want)
-        if (offset > kMaxStreamingInflateBytes) {
-            return EIO;
-        }
-        z_stream zs{};
-        if (inflateInit2(&zs, -MAX_WBITS) != Z_OK)
-            return EIO;
-        InflateGuard guard(&zs);
-        guard.activate();
+        // 大文件（> 8 MiB）：使用 O(1) 内存零落盘游标流式解压，无硬性体积上限
+        StreamCodec zcodec = StreamCodec::None;
+        if (method == 8) zcodec = StreamCodec::RawDeflate;
+        else if (method == 12) zcodec = StreamCodec::Bzip2;
+        else zcodec = StreamCodec::Zstd;
 
-        std::vector<uint8_t> in_chunk(65536);
-        std::vector<uint8_t> discard(65536);
-        uint64_t comp_pos = 0;
-        uint64_t out_pos = 0;
+        std::lock_guard<std::mutex> lk(mu);
+        const bool same_entry =
+            (zip_cursor_node_idx == node_idx && zip_cursor.initialized() &&
+             zip_cursor.codec == zcodec && !zip_cursor.failed);
+        const bool backward_seek = (same_entry && offset < zip_cursor.out_pos);
+        if (!same_entry || backward_seek) {
+            if (backward_seek || offset >= 16ULL * 1024ULL * 1024ULL) {
+                emit_advisory_once(make_conversion_advice(
+                    "Large compressed ZIP entry (> 8 MiB) uses O(1)-memory streaming decompression; random/backward seeks replay from entry start (no temp disk used)."));
+            }
+            if (!zip_cursor.init(file, file_size, data_offset, comp_sz, zcodec)) {
+                zip_cursor_node_idx = SIZE_MAX;
+                return EIO;
+            }
+            zip_cursor_node_idx = node_idx;
+        }
+
+        if (offset > zip_cursor.out_pos) {
+            if (offset - zip_cursor.out_pos >= 16ULL * 1024ULL * 1024ULL) {
+                emit_advisory_once(make_conversion_advice(
+                    "Large compressed ZIP entry (> 8 MiB) is decompressing sequentially to requested offset using bounded memory."));
+            }
+            if (!zip_cursor.skip_exact(offset - zip_cursor.out_pos)) {
+                return EIO;
+            }
+        }
+
         size_t copied = 0;
         uint8_t *dst = static_cast<uint8_t *>(buf);
-
         while (copied < want) {
-            if (zs.avail_in == 0 && comp_pos < comp_sz) {
-                const size_t take = static_cast<size_t>(
-                    std::min<uint64_t>(in_chunk.size(), comp_sz - comp_pos));
-                if (!pread_exact(data_offset + comp_pos, in_chunk.data(), take))
-                    return EIO;
-                comp_pos += take;
-                zs.next_in = in_chunk.data();
-                zs.avail_in = static_cast<uInt>(take);
-            }
-
-            if (out_pos < offset) {
-                const size_t skip_max = static_cast<size_t>(
-                    std::min<uint64_t>(discard.size(), offset - out_pos));
-                zs.next_out = discard.data();
-                zs.avail_out = static_cast<uInt>(skip_max);
-                const int zrc = inflate(&zs, Z_NO_FLUSH);
-                const size_t produced = skip_max - zs.avail_out;
-                out_pos += produced;
-                if (zrc == Z_STREAM_END && out_pos < offset) return EIO;
-                if (zrc != Z_OK && zrc != Z_STREAM_END && zrc != Z_BUF_ERROR) return EIO;
-                if (produced == 0 && zs.avail_in == 0 && comp_pos >= comp_sz) return EIO;
-            } else {
-                const size_t need_more = std::min<size_t>(want - copied, 1024u * 1024u);
-                zs.next_out = dst + copied;
-                zs.avail_out = static_cast<uInt>(need_more);
-                const int zrc = inflate(&zs, Z_NO_FLUSH);
-                const size_t produced = need_more - zs.avail_out;
-                out_pos += produced;
-                copied += produced;
-                if (copied >= want) break;
-                if (zrc == Z_STREAM_END) break;
-                if (zrc != Z_OK && zrc != Z_BUF_ERROR) return EIO;
-                if (produced == 0 && zs.avail_in == 0 && comp_pos >= comp_sz) break;
-            }
+            const size_t n = zip_cursor.read_some(dst + copied, want - copied);
+            if (n == 0) break;
+            copied += n;
         }
 
-        if (copied == 0 && want > 0) return EIO;
+        if (zip_cursor.failed || (copied == 0 && want > 0)) return EIO;
         *bytes_read = copied;
         return 0;
     }
@@ -1011,42 +1516,115 @@ struct ArchiveBasicBackend::Impl {
         }
     }
 
-    bool try_open_tar() {
-        if (file_size < 512) return false;
-        uint8_t first[512]{};
-        if (!pread_exact(0, first, 512)) return false;
-        if (is_zero_block(first) || !check_tar_checksum(first))
+    bool parse_tar_source(bool is_compressed, StreamCodec codec, const char *engine_label) {
+        mem_tar.clear();
+        streaming_mode = false;
+        tar_mode = TarReadMode::Disk;
+        tar_comp_codec = codec;
+
+        bool collect_mem = false;
+        if (is_compressed) {
+            if (!tar_cursor.init(file, file_size, 0, file_size, codec)) {
+                error = tar_cursor.error.empty() ? "failed to initialize compressed TAR stream" : tar_cursor.error;
+                return false;
+            }
+            collect_mem = true;
+        } else {
+            if (file_size < 512) return false;
+        }
+
+        uint64_t pos = 0;
+        auto read_src = [&](void *dst, size_t len) -> bool {
+            if (!is_compressed) {
+                if (len > file_size - pos) return false;
+                return pread_exact(pos, dst, len);
+            }
+            return tar_cursor.read_exact(dst, len);
+        };
+        auto skip_src = [&](uint64_t len) -> bool {
+            if (!is_compressed) {
+                return len <= file_size - pos;
+            }
+            return tar_cursor.skip_exact(len);
+        };
+
+        auto fail_tar = [&](const char *msg) {
+            error = msg;
+            reset_tree();
+            mem_tar.clear();
+            mem_tar.shrink_to_fit();
+            tar_mode = TarReadMode::Disk;
+            streaming_mode = false;
             return false;
+        };
+
+        uint8_t first[512]{};
+        if (!read_src(first, 512)) {
+            if (is_compressed && !tar_cursor.error.empty()) {
+                return fail_tar(tar_cursor.error.c_str());
+            }
+            return false;
+        }
+        if (is_zero_block(first) || !check_tar_checksum(first)) {
+            if (is_compressed) {
+                return fail_tar("decompressed stream is not a valid TAR archive");
+            }
+            return false;
+        }
 
         reset_tree();
-        uint64_t pos = 0;
+        auto append_mem = [&](const void *src, size_t len) {
+            if (!collect_mem || len == 0) return;
+            if (mem_tar.size() > kMemTarThresholdBytes ||
+                len > kMemTarThresholdBytes - mem_tar.size()) {
+                collect_mem = false;
+                mem_tar.clear();
+                mem_tar.shrink_to_fit();
+                return;
+            }
+            const uint8_t *p = static_cast<const uint8_t *>(src);
+            mem_tar.insert(mem_tar.end(), p, p + len);
+        };
+
         size_t header_count = 0;
         std::string next_gnu_longname;
         std::string next_pax_path;
         bool next_has_pax_size = false;
         uint64_t next_pax_size = 0;
+        bool have_prefetched_first = true;
 
-        while (pos + 512 <= file_size) {
-            if (++header_count > kMaxTarHeaders) {
-                error = "TAR header count limit exceeded";
-                return false;
-            }
+        while (true) {
             uint8_t hdr[512]{};
-            if (!pread_exact(pos, hdr, 512)) return false;
+            if (have_prefetched_first) {
+                std::memcpy(hdr, first, 512);
+                have_prefetched_first = false;
+            } else {
+                if (!is_compressed && pos + 512 > file_size) break;
+                if (!read_src(hdr, 512)) {
+                    if (is_compressed && !tar_cursor.failed && tar_cursor.eof && header_count > 0) {
+                        break;
+                    }
+                    return fail_tar(is_compressed && !tar_cursor.error.empty()
+                                        ? tar_cursor.error.c_str()
+                                        : "failed to read TAR header");
+                }
+            }
+            if (++header_count > kMaxTarHeaders) {
+                return fail_tar("TAR header count limit exceeded");
+            }
+            append_mem(hdr, 512);
             pos += 512;
 
             if (is_zero_block(hdr)) {
                 break; // 正常 tar 结束标记
             }
             if (!check_tar_checksum(hdr)) {
-                error = "malformed TAR header checksum";
-                return false;
+                return fail_tar("malformed TAR header checksum");
             }
 
             uint64_t entry_size = 0;
             if (!parse_tar_octal_or_base256(hdr + 124, 12, &entry_size)) {
-                error = "invalid TAR entry size";
-                return false;
+                return fail_tar("invalid TAR entry size");
             }
             if (next_has_pax_size) {
                 entry_size = next_pax_size;
@@ -1059,21 +1637,39 @@ struct ArchiveBasicBackend::Impl {
             const uint64_t padded = (entry_size > UINT64_MAX - 511ULL)
                 ? UINT64_MAX
                 : ((entry_size + 511ULL) & ~511ULL);
-            if (entry_size > file_size - pos || padded > file_size - pos) {
-                error = "TAR entry payload exceeds archive size";
-                return false;
+            if (padded == UINT64_MAX || (!is_compressed && (entry_size > file_size - pos || padded > file_size - pos))) {
+                return fail_tar("TAR entry payload exceeds archive size");
             }
 
             if (typeflag == 'L' || typeflag == 'x' || typeflag == 'g' || typeflag == 'K') {
-                if (entry_size <= 64u * 1024u) {
-                    std::string meta(static_cast<size_t>(entry_size), '\0');
-                    if (entry_size > 0 && !pread_exact(pos, meta.data(), meta.size()))
-                        return false;
+                if (padded <= 64u * 1024u) {
+                    std::vector<uint8_t> meta_blk(static_cast<size_t>(padded), 0);
+                    if (padded > 0 && !read_src(meta_blk.data(), meta_blk.size())) {
+                        return fail_tar("failed to read TAR metadata payload");
+                    }
+                    append_mem(meta_blk.data(), meta_blk.size());
+                    std::string meta(reinterpret_cast<const char *>(meta_blk.data()),
+                                     static_cast<size_t>(entry_size));
                     if (typeflag == 'L') {
                         while (!meta.empty() && meta.back() == '\0') meta.pop_back();
                         next_gnu_longname = std::move(meta);
                     } else if (typeflag == 'x') {
                         parse_pax_records(meta, &next_pax_path, &next_has_pax_size, &next_pax_size);
+                    }
+                } else if (padded > 0) {
+                    if (collect_mem && padded <= kMemTarThresholdBytes - mem_tar.size()) {
+                        const size_t old_sz = mem_tar.size();
+                        mem_tar.resize(old_sz + static_cast<size_t>(padded));
+                        if (!read_src(mem_tar.data() + old_sz, static_cast<size_t>(padded))) {
+                            return fail_tar("failed to read TAR extended metadata");
+                        }
+                    } else {
+                        collect_mem = false;
+                        mem_tar.clear();
+                        mem_tar.shrink_to_fit();
+                        if (!skip_src(padded)) {
+                            return fail_tar("failed to skip TAR extended metadata");
+                        }
                     }
                 }
                 pos += padded;
@@ -1121,34 +1717,190 @@ struct ArchiveBasicBackend::Impl {
                     if (!insert_node(segs, actual_dir, actual_dir ? 0 : entry_size, ft,
                                      NodeKind::Tar, 0, entry_size, 0,
                                      pos, !actual_dir, L"")) {
-                        error = "TAR entry count limit exceeded";
-                        return false;
+                        return fail_tar("TAR entry count limit exceeded");
                     }
                 }
             }
 
+            if (padded > 0) {
+                if (is_compressed && collect_mem && padded <= kMemTarThresholdBytes - mem_tar.size()) {
+                    const size_t old_sz = mem_tar.size();
+                    mem_tar.resize(old_sz + static_cast<size_t>(padded));
+                    if (!read_src(mem_tar.data() + old_sz, static_cast<size_t>(padded))) {
+                        return fail_tar(!tar_cursor.error.empty()
+                                            ? tar_cursor.error.c_str()
+                                            : "TAR entry payload is truncated");
+                    }
+                } else {
+                    if (collect_mem) {
+                        collect_mem = false;
+                        mem_tar.clear();
+                        mem_tar.shrink_to_fit();
+                    }
+                    if (!skip_src(padded)) {
+                        return fail_tar(is_compressed && !tar_cursor.error.empty()
+                                            ? tar_cursor.error.c_str()
+                                            : "TAR entry payload is truncated");
+                    }
+                }
+            }
             pos += padded;
         }
 
-        engine = "tar";
+        if (is_compressed) {
+            if (collect_mem) {
+                tar_mode = TarReadMode::MemoryBuffer;
+                streaming_mode = false;
+                tar_cursor.cleanup();
+                if (mem_tar.size() >= kSoftWarnCompressedTarBytes) {
+                    emit_advisory_once(make_conversion_advice(
+                        "Compressed solid TAR loaded into bounded memory (> 16 MiB); large solid archives incur initial decompression overhead."));
+                }
+            } else {
+                tar_mode = TarReadMode::CompressedStream;
+                streaming_mode = true;
+                tar_cursor.reset();
+                emit_advisory_once(make_conversion_advice(
+                    "Large solid compressed TAR (> 64 MiB) switched to O(1)-memory zero-disk streaming mode: sequential reads are smooth, while random/backward seeks must replay the compressed stream."));
+            }
+        } else {
+            tar_mode = TarReadMode::Disk;
+            streaming_mode = false;
+        }
+
+        engine = engine_label;
         loaded = true;
         error.clear();
         return true;
     }
 
-    int read_tar_node(size_t node_idx, void *buf, size_t size, uint64_t offset, size_t *bytes_read) const {
-        const EntryNode &node = nodes[node_idx];
-        if (node.is_directory) return EISDIR;
-        if (!node.data_offset_valid) return EIO;
-        if (offset >= node.size || size == 0) {
-            *bytes_read = 0;
+    bool try_open_tar() {
+        return parse_tar_source(false, StreamCodec::None, "tar");
+    }
+
+    bool try_open_compressed_tar() {
+        if (file_size < 3) return false;
+        uint8_t magic[6]{};
+        const size_t magic_len = static_cast<size_t>(std::min<uint64_t>(file_size, sizeof(magic)));
+        if (!pread_exact(0, magic, magic_len)) return false;
+
+        StreamCodec codec = StreamCodec::None;
+        const char *label = nullptr;
+        if (magic_len >= 2 && magic[0] == 0x1Fu && magic[1] == 0x8Bu) {
+            codec = StreamCodec::Gzip;
+            label = "tar.gz";
+        } else if (magic_len >= 4 && magic[0] == 0x28u && magic[1] == 0xB5u &&
+                   magic[2] == 0x2Fu && magic[3] == 0xFDu) {
+            codec = StreamCodec::Zstd;
+            label = "tar.zst";
+        } else if (magic_len >= 6 && std::memcmp(magic, "\xFD\x37\x7A\x58\x5A\x00", 6) == 0) {
+            codec = StreamCodec::Xz;
+            label = "tar.xz";
+        } else if (magic_len >= 3 && magic[0] == 'B' && magic[1] == 'Z' && magic[2] == 'h') {
+            codec = StreamCodec::Bzip2;
+            label = "tar.bz2";
+        }
+        if (codec == StreamCodec::None) return false;
+
+        return parse_tar_source(true, codec, label);
+    }
+
+    bool seek_tar_cursor_locked(uint64_t target, bool advise_backward) {
+        if (!tar_cursor.initialized() || tar_cursor.codec != tar_comp_codec || tar_cursor.failed) {
+            if (!tar_cursor.init(file, file_size, 0, file_size, tar_comp_codec))
+                return false;
+        }
+        if (target < tar_cursor.out_pos) {
+            if (advise_backward) {
+                emit_advisory_once(make_conversion_advice(
+                    "Backward seek inside large solid compressed TAR replays from stream start using bounded memory."));
+            }
+            if (!tar_cursor.reset()) return false;
+        }
+        if (target > tar_cursor.out_pos) {
+            if (!tar_cursor.skip_exact(target - tar_cursor.out_pos))
+                return false;
+        }
+        return true;
+    }
+
+    int read_tar_node(size_t node_idx, void *buf, size_t size, uint64_t offset, size_t *bytes_read) {
+        uint64_t data_offset = 0;
+        uint64_t file_sz = 0;
+        {
+            const EntryNode &node = nodes[node_idx];
+            if (node.is_directory) return EISDIR;
+            if (!node.data_offset_valid) return EIO;
+            if (offset >= node.size || size == 0) {
+                *bytes_read = 0;
+                return 0;
+            }
+            data_offset = node.data_offset;
+            file_sz = node.size;
+        }
+
+        const size_t want = static_cast<size_t>(
+            std::min<uint64_t>(size, file_sz - offset));
+
+        if (tar_mode == TarReadMode::Disk) {
+            if (!pread_exact(data_offset + offset, buf, want))
+                return EIO;
+            *bytes_read = want;
             return 0;
         }
-        const size_t want = static_cast<size_t>(
-            std::min<uint64_t>(size, node.size - offset));
-        if (!pread_exact(node.data_offset + offset, buf, want))
+
+        if (tar_mode == TarReadMode::MemoryBuffer) {
+            if (data_offset > mem_tar.size() || offset > mem_tar.size() - data_offset ||
+                want > mem_tar.size() - data_offset - offset) {
+                return EIO;
+            }
+            std::memcpy(buf, mem_tar.data() + data_offset + offset, want);
+            *bytes_read = want;
+            return 0;
+        }
+
+        // TarReadMode::CompressedStream：O(1) 内存流式游标 + 小条目有界 LRU 缓存
+        std::lock_guard<std::mutex> lk(mu);
+        if (file_sz <= kMaxDeflateCacheEntryBytes) {
+            auto it = deflate_map.find(node_idx);
+            if (it != deflate_map.end()) {
+                deflate_lru.splice(deflate_lru.begin(), deflate_lru, it->second);
+                const auto &cached = it->second->data;
+                const size_t avail = cached.size() > offset
+                    ? static_cast<size_t>(std::min<uint64_t>(cached.size() - offset, size))
+                    : 0;
+                if (avail > 0) std::memcpy(buf, cached.data() + offset, avail);
+                *bytes_read = avail;
+                return 0;
+            }
+            if (!seek_tar_cursor_locked(data_offset, false))
+                return EIO;
+            std::vector<uint8_t> plain(static_cast<size_t>(file_sz));
+            if (!plain.empty() && !tar_cursor.read_exact(plain.data(), plain.size()))
+                return EIO;
+            const size_t avail = plain.size() > offset
+                ? static_cast<size_t>(std::min<uint64_t>(plain.size() - offset, size))
+                : 0;
+            if (avail > 0) std::memcpy(buf, plain.data() + offset, avail);
+            cache_small_plain_locked(node_idx, std::move(plain));
+            *bytes_read = avail;
+            return 0;
+        }
+
+        const uint64_t target = data_offset + offset;
+        if (!seek_tar_cursor_locked(target, true))
             return EIO;
-        *bytes_read = want;
+
+        size_t copied = 0;
+        uint8_t *dst = static_cast<uint8_t *>(buf);
+        while (copied < want) {
+            const size_t n = tar_cursor.read_some(dst + copied, want - copied);
+            if (n == 0) break;
+            copied += n;
+        }
+        if (tar_cursor.failed || (copied == 0 && want > 0))
+            return EIO;
+        *bytes_read = copied;
         return 0;
     }
 
@@ -1159,7 +1911,8 @@ struct ArchiveBasicBackend::Impl {
         if (la_dll) return true;
         la_dll = LoadLibraryW(L"libarchive-13.dll");
         if (!la_dll) {
-            error = "archive-basic supports ZIP and uncompressed TAR natively; optional runtime fallback libarchive-13.dll was not found";
+            error = make_conversion_advice(
+                "archive-basic natively supports ZIP, TAR, and compressed TAR (.tar.gz/.tar.zst/.tar.xz/.tar.bz2); optional runtime fallback libarchive-13.dll was not found.");
             return false;
         }
 #define BIND_LA(member, sym, type) do { \
@@ -1253,6 +2006,8 @@ struct ArchiveBasicBackend::Impl {
         engine = "libarchive-runtime";
         loaded = true;
         error.clear();
+        emit_advisory_once(make_conversion_advice(
+            "Opened via optional runtime libarchive sequential fallback; random access in solid archives (7z/RAR) may be slow."));
         return true;
     }
 
@@ -1379,8 +2134,32 @@ ArchiveBasicBackend::ArchiveBasicBackend(const std::wstring &archive_path)
     const std::string tar_err = impl_->error;
     impl_->error.clear();
 
+    if (impl_->try_open_compressed_tar()) return;
+    const std::string ctar_err = impl_->error;
+    if (!ctar_err.empty()) {
+        impl_->error = ctar_err;
+        return;
+    }
+    impl_->error.clear();
+
     if (impl_->try_open_libarchive_fallback(archive_path_)) return;
-    if (impl_->error.empty()) {
+    const std::string fallback_err = impl_->error;
+
+    uint8_t hdr[7]{};
+    const size_t hlen = static_cast<size_t>(std::min<uint64_t>(impl_->file_size, sizeof(hdr)));
+    const bool is_solid_7z_or_rar =
+        (hlen >= 6 && impl_->pread_exact(0, hdr, hlen) &&
+         (std::memcmp(hdr, "\x37\x7A\xBC\xAF\x27\x1C", 6) == 0 ||
+          std::memcmp(hdr, "Rar!\x1A\x07", 6) == 0));
+
+    if (is_solid_7z_or_rar) {
+        impl_->error = make_conversion_advice(
+            "Solid 7z/RAR archive could not be opened (optional runtime libarchive-13.dll unavailable or failed).");
+    } else if (!ctar_err.empty()) {
+        impl_->error = ctar_err;
+    } else if (!fallback_err.empty()) {
+        impl_->error = fallback_err;
+    } else {
         impl_->error = !zip_err.empty() ? zip_err : (!tar_err.empty() ? tar_err : "unsupported archive format");
     }
 }
@@ -1391,6 +2170,10 @@ bool ArchiveBasicBackend::is_loaded() const noexcept {
     return impl_ && impl_->loaded;
 }
 
+bool ArchiveBasicBackend::is_streaming_mode() const noexcept {
+    return impl_ && impl_->streaming_mode;
+}
+
 const std::string &ArchiveBasicBackend::engine_name() const noexcept {
     static const std::string kEmpty;
     return impl_ ? impl_->engine : kEmpty;
@@ -1399,6 +2182,13 @@ const std::string &ArchiveBasicBackend::engine_name() const noexcept {
 const std::string &ArchiveBasicBackend::last_error() const noexcept {
     static const std::string kEmpty;
     return impl_ ? impl_->error : kEmpty;
+}
+
+const std::string &ArchiveBasicBackend::advisory_note() const noexcept {
+    static const std::string kEmpty;
+    if (!impl_) return kEmpty;
+    std::lock_guard<std::mutex> lk(impl_->advisory_mu);
+    return impl_->advisory_note;
 }
 
 size_t ArchiveBasicBackend::entry_count() const noexcept {
