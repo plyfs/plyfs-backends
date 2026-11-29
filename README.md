@@ -66,4 +66,4 @@ Implement `plyfs::PosixFsOps` and wrap with `plyfs::PosixBackendAdapter`; see th
 
 ## Vote on the Wave-2 Roadmap
 
-Should we prioritize **PlyFS Desktop (GUI + Pro CLI)** or **CowGit (zero-copy Agent workspaces)**? Join the pinned poll in GitHub Discussions!
+Should we prioritize **PlyFS Desktop GUI**, **CowGit (zero-copy Agent workspaces)**, **SFTP / SSHFS**, or new filesystems? Join the pinned poll in GitHub Discussions!

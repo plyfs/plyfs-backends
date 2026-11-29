@@ -61,4 +61,4 @@ plyfs mount assets/demo-qcow2-iso.qcow2#part=1 /tmp/plyfs-mnt   # Linux FUSE3
 
 ## 投票决定 Wave-2 优先方向
 
-Wave-2 你最希望优先落地 **PlyFS 桌面端（GUI + Pro CLI）**，还是 **CowGit AI Agent 零拷贝工作区**？欢迎在 GitHub Discussions 置顶投票中参与讨论！
+Wave-2 你最希望优先落地 **PlyFS 桌面端 GUI**、**CowGit（AI Agent 零拷贝工作区）**、**免驱动 SFTP 挂载** 还是更多文件系统支持？欢迎在 GitHub Discussions 置顶投票中参与讨论！
