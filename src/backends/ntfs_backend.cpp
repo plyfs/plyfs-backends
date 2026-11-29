@@ -8,11 +8,14 @@
 
 #include "ntfs_backend.h"
 #include <windows.h>
+#include <winioctl.h>
 #include <fileapi.h>
 #include <errno.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <limits>
 #include <vector>
 
 /* ================================================================ */
@@ -57,6 +60,15 @@ static int error_from_win32(DWORD last_err) {
             return EEXIST;
         case ERROR_DIR_NOT_EMPTY:
             return ENOTEMPTY;
+        case ERROR_DISK_FULL:
+        case ERROR_HANDLE_DISK_FULL:
+            return ENOSPC;
+        case ERROR_WRITE_PROTECT:
+            return EROFS;
+        case ERROR_DIRECTORY:
+            return ENOTDIR;
+        case ERROR_INVALID_PARAMETER:
+            return EINVAL;
         case ERROR_NOT_READY:
         case ERROR_BAD_UNIT:
             return EIO;
@@ -84,9 +96,12 @@ static DirEntry from_find_data(const WIN32_FIND_DATAW &fd) {
 NtfsBackend::NtfsBackend(const std::wstring &root_path)
     : root_path_(root_path)
 {
-    // 确保根路径末尾无反斜杠
-    while (!root_path_.empty() && root_path_.back() == L'\\')
+    // 去掉多余尾随反斜杠，但保留盘符根目录（如 "C:\\"）的必要反斜杠
+    while (root_path_.size() > 1 && root_path_.back() == L'\\') {
+        if (root_path_.size() == 3 && root_path_[1] == L':')
+            break;
         root_path_.pop_back();
+    }
 }
 
 NtfsBackend::~NtfsBackend() = default;
@@ -149,37 +164,71 @@ int NtfsBackend::create(const std::wstring &path, uint32_t file_attributes,
 int NtfsBackend::read(FileHandle fh, void *buf, size_t size, uint64_t offset,
                       size_t *bytes_read)
 {
-    HANDLE h = (HANDLE)fh;
-    OVERLAPPED ov = {0};
-    ov.Offset     = (DWORD)(offset & 0xFFFFFFFF);
-    ov.OffsetHigh = (DWORD)(offset >> 32);
+    if (bytes_read) *bytes_read = 0;
+    if (size > 0 && !buf) return EINVAL;
+    if (size == 0) return 0;
 
-    DWORD dwRead = 0;
-    if (!ReadFile(h, buf, (DWORD)size, &dwRead, &ov)) {
-        DWORD err = GetLastError();
-        if (err == ERROR_HANDLE_EOF) {
-            *bytes_read = 0;
-            return 0;
+    HANDLE h = (HANDLE)fh;
+    auto *dst = static_cast<uint8_t *>(buf);
+    size_t total = 0;
+    constexpr size_t kMaxChunk = 64u * 1024u * 1024u;
+
+    while (total < size) {
+        if (total > std::numeric_limits<uint64_t>::max() - offset)
+            return EINVAL;
+        const uint64_t cur_off = offset + total;
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(size - total, kMaxChunk));
+        OVERLAPPED ov = {0};
+        ov.Offset     = (DWORD)(cur_off & 0xFFFFFFFF);
+        ov.OffsetHigh = (DWORD)(cur_off >> 32);
+
+        DWORD dwRead = 0;
+        if (!ReadFile(h, dst + total, chunk, &dwRead, &ov)) {
+            DWORD err = GetLastError();
+            if (err == ERROR_HANDLE_EOF) {
+                break;
+            }
+            return error_from_win32(err);
         }
-        return error_from_win32(err);
+        total += dwRead;
+        if (dwRead < chunk) {
+            break;
+        }
     }
-    *bytes_read = dwRead;
+    if (bytes_read) *bytes_read = total;
     return 0;
 }
 
 int NtfsBackend::write(FileHandle fh, const void *buf, size_t size,
                        uint64_t offset, size_t *bytes_written)
 {
+    if (bytes_written) *bytes_written = 0;
+    if (size > 0 && !buf) return EINVAL;
+    if (size == 0) return 0;
+
     HANDLE h = (HANDLE)fh;
-    OVERLAPPED ov = {0};
-    ov.Offset     = (DWORD)(offset & 0xFFFFFFFF);
-    ov.OffsetHigh = (DWORD)(offset >> 32);
+    const auto *src = static_cast<const uint8_t *>(buf);
+    size_t total = 0;
+    constexpr size_t kMaxChunk = 64u * 1024u * 1024u;
 
-    DWORD dwWritten = 0;
-    if (!WriteFile(h, buf, (DWORD)size, &dwWritten, &ov))
-        return error_from_win32(GetLastError());
+    while (total < size) {
+        if (total > std::numeric_limits<uint64_t>::max() - offset)
+            return EINVAL;
+        const uint64_t cur_off = offset + total;
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(size - total, kMaxChunk));
+        OVERLAPPED ov = {0};
+        ov.Offset     = (DWORD)(cur_off & 0xFFFFFFFF);
+        ov.OffsetHigh = (DWORD)(cur_off >> 32);
 
-    *bytes_written = dwWritten;
+        DWORD dwWritten = 0;
+        if (!WriteFile(h, src + total, chunk, &dwWritten, &ov))
+            return error_from_win32(GetLastError());
+        total += dwWritten;
+        if (dwWritten < chunk) {
+            break;
+        }
+    }
+    if (bytes_written) *bytes_written = total;
     return 0;
 }
 
@@ -196,7 +245,9 @@ int NtfsBackend::close(FileHandle fh) {
 /* ================================================================ */
 
 int NtfsBackend::readdir(const std::wstring &path, std::vector<DirEntry> *out) {
-    std::wstring pattern = full_path(path);
+    if (!out) return EINVAL;
+    std::wstring dir = full_path(path);
+    std::wstring pattern = dir;
     if (!pattern.empty() && pattern.back() != L'\\')
         pattern.push_back(L'\\');
     pattern += L'*';
@@ -205,8 +256,14 @@ int NtfsBackend::readdir(const std::wstring &path, std::vector<DirEntry> *out) {
     HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
     if (hFind == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
-            return 0;  // 空目录 = 无条目
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            DWORD attrs = GetFileAttributesW(dir.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES)
+                return ENOENT;
+            if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
+                return ENOTDIR;
+            return 0;  // 确实是已存在的空目录
+        }
         return error_from_win32(err);
     }
 
@@ -313,6 +370,7 @@ int NtfsBackend::create_sparse(const std::wstring &path, uint64_t size,
     }
 
     // 5. 创建空 cowmap sidecar（全 0 位图）
+    std::lock_guard<std::mutex> cm_lk(cowmap_mu_);
     uint64_t cowmap_bytes = cowmap_size_bytes(size);
     std::wstring cm_path = cowmap_path(fp);
     HANDLE h_cm = CreateFileW(cm_path.c_str(),
@@ -326,11 +384,23 @@ int NtfsBackend::create_sparse(const std::wstring &path, uint64_t size,
         DeleteFileW(fp.c_str());
         return error_from_win32(err);
     }
-    // 写入全零位图
+    // 写入全零位图（检查返回值，防止半写入位图残留）
     if (cowmap_bytes > 0) {
-        std::vector<char> zeros((size_t)cowmap_bytes, 0);
-        DWORD written;
-        WriteFile(h_cm, zeros.data(), (DWORD)zeros.size(), &written, nullptr);
+        std::vector<char> zeros(static_cast<size_t>(std::min<uint64_t>(cowmap_bytes, 65536u)), 0);
+        uint64_t remain = cowmap_bytes;
+        while (remain > 0) {
+            DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(remain, zeros.size()));
+            DWORD written = 0;
+            if (!WriteFile(h_cm, zeros.data(), chunk, &written, nullptr) || written != chunk) {
+                DWORD err = GetLastError();
+                CloseHandle(h_cm);
+                CloseHandle(h);
+                DeleteFileW(cm_path.c_str());
+                DeleteFileW(fp.c_str());
+                return error_from_win32(err);
+            }
+            remain -= written;
+        }
     }
     CloseHandle(h_cm);
 
@@ -341,6 +411,8 @@ int NtfsBackend::create_sparse(const std::wstring &path, uint64_t size,
 int NtfsBackend::query_block(const std::wstring &path, uint64_t block_index,
                              bool *written)
 {
+    if (!written) return EINVAL;
+    std::lock_guard<std::mutex> cm_lk(cowmap_mu_);
     std::wstring cm_path = cowmap_path(full_path(path));
     HANDLE h = CreateFileW(cm_path.c_str(), FILE_GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -357,10 +429,14 @@ int NtfsBackend::query_block(const std::wstring &path, uint64_t block_index,
 
     LARGE_INTEGER li;
     li.QuadPart = (LONGLONG)byte_idx;
-    SetFilePointerEx(h, li, nullptr, FILE_BEGIN);
+    if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) {
+        DWORD err = GetLastError();
+        CloseHandle(h);
+        return error_from_win32(err);
+    }
 
     uint8_t byte_val = 0;
-    DWORD read;
+    DWORD read = 0;
     if (!ReadFile(h, &byte_val, 1, &read, nullptr) || read != 1) {
         // 超出位图范围 → 块未写入
         *written = false;
@@ -375,6 +451,7 @@ int NtfsBackend::query_block(const std::wstring &path, uint64_t block_index,
 
 int NtfsBackend::mark_block(const std::wstring &path, uint64_t block_index)
 {
+    std::lock_guard<std::mutex> cm_lk(cowmap_mu_);
     std::wstring cm_path = cowmap_path(full_path(path));
     HANDLE h = CreateFileW(cm_path.c_str(),
                            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
@@ -395,18 +472,22 @@ int NtfsBackend::mark_block(const std::wstring &path, uint64_t block_index)
         return error_from_win32(err);
     }
 
-    // 读-改-写
+    // 读-改-写（受 cowmap_mu_ 串行化保护）
     uint8_t byte_val = 0;
-    DWORD read;
+    DWORD read = 0;
     if (!ReadFile(h, &byte_val, 1, &read, nullptr) || read != 1) {
         byte_val = 0;
     }
     byte_val |= bit_mask;
 
     li.QuadPart = (LONGLONG)byte_idx;
-    SetFilePointerEx(h, li, nullptr, FILE_BEGIN);
-    DWORD written;
-    if (!WriteFile(h, &byte_val, 1, &written, nullptr)) {
+    if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) {
+        DWORD err = GetLastError();
+        CloseHandle(h);
+        return error_from_win32(err);
+    }
+    DWORD written = 0;
+    if (!WriteFile(h, &byte_val, 1, &written, nullptr) || written != 1) {
         DWORD err = GetLastError();
         CloseHandle(h);
         return error_from_win32(err);
@@ -420,15 +501,22 @@ int NtfsBackend::mark_block(const std::wstring &path, uint64_t block_index)
 /*  Snapshot / Rollback                                              */
 /* ================================================================ */
 
-// 快照元数据文件后缀
+// 快照元数据与脏块数据文件后缀
 static constexpr const wchar_t *SNAP_META_SUFFIX = L".meta";
+static constexpr const wchar_t *SNAP_DATA_SUFFIX = L".snapdata";
 
 // 快照目录前缀
 static constexpr const wchar_t *SNAP_DIR_PREFIX = L".snapshots";
 
 // 获取快照目录路径
 static std::wstring snap_dir(const std::wstring &base, const std::wstring &name) {
-    return base + L"\\" + SNAP_DIR_PREFIX + L"\\" + name;
+    std::wstring res = base;
+    if (!res.empty() && res.back() != L'\\')
+        res.push_back(L'\\');
+    res += SNAP_DIR_PREFIX;
+    res.push_back(L'\\');
+    res += name;
+    return res;
 }
 
 // 保存元数据：文件大小 + 属性（简单文本格式，无外部依赖）
@@ -441,10 +529,184 @@ static int save_meta(const std::wstring &meta_path, uint64_t size,
     char buf[128];
     int len = snprintf(buf, sizeof(buf), "%llu %lu\n",
                        (unsigned long long)size, (unsigned long)attributes);
-    DWORD written;
-    WriteFile(h, buf, (DWORD)len, &written, nullptr);
+    if (len <= 0) {
+        CloseHandle(h);
+        return EIO;
+    }
+    DWORD written = 0;
+    if (!WriteFile(h, buf, (DWORD)len, &written, nullptr) || written != (DWORD)len) {
+        DWORD err = GetLastError();
+        CloseHandle(h);
+        return error_from_win32(err);
+    }
     CloseHandle(h);
     return 0;
+}
+
+static bool write_all_handle(HANDLE h, const void *data, size_t len) {
+    const auto *p = static_cast<const uint8_t *>(data);
+    size_t done = 0;
+    while (done < len) {
+        DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - done, 1048576u));
+        DWORD wr = 0;
+        if (!WriteFile(h, p + done, chunk, &wr, nullptr) || wr != chunk)
+            return false;
+        done += wr;
+    }
+    return true;
+}
+
+static bool read_exact_handle(HANDLE h, void *data, size_t len) {
+    auto *p = static_cast<uint8_t *>(data);
+    size_t done = 0;
+    while (done < len) {
+        DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - done, 1048576u));
+        DWORD rd = 0;
+        if (!ReadFile(h, p + done, chunk, &rd, nullptr) || rd == 0)
+            return false;
+        done += rd;
+    }
+    return true;
+}
+
+// 备份所有在 cowmap 中置位的 64KB 脏块，确保回滚可恢复快照时刻的实际内容
+static int save_dirty_blocks(const std::wstring &file_path,
+                             const std::wstring &cm_path,
+                             uint64_t file_size,
+                             const std::wstring &snap_data_path) {
+    HANDLE h_cm = CreateFileW(cm_path.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h_cm == INVALID_HANDLE_VALUE)
+        return error_from_win32(GetLastError());
+
+    LARGE_INTEGER cm_sz{};
+    if (!GetFileSizeEx(h_cm, &cm_sz) || cm_sz.QuadPart < 0) {
+        DWORD err = GetLastError();
+        CloseHandle(h_cm);
+        return error_from_win32(err);
+    }
+    std::vector<uint8_t> bitmap(static_cast<size_t>(cm_sz.QuadPart));
+    if (!bitmap.empty() && !read_exact_handle(h_cm, bitmap.data(), bitmap.size())) {
+        CloseHandle(h_cm);
+        return EIO;
+    }
+    CloseHandle(h_cm);
+
+    HANDLE h_src = CreateFileW(file_path.c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h_src == INVALID_HANDLE_VALUE)
+        return error_from_win32(GetLastError());
+
+    HANDLE h_dst = CreateFileW(snap_data_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h_dst == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        CloseHandle(h_src);
+        return error_from_win32(err);
+    }
+
+    std::vector<uint8_t> block_buf(COW_BLOCK_SIZE);
+    int rc = 0;
+    for (size_t byte_i = 0; byte_i < bitmap.size() && rc == 0; ++byte_i) {
+        uint8_t b = bitmap[byte_i];
+        if (b == 0) continue;
+        for (uint8_t bit = 0; bit < 8; ++bit) {
+            if ((b & (1u << bit)) == 0) continue;
+            uint64_t block_idx = static_cast<uint64_t>(byte_i) * 8u + bit;
+            uint64_t off = block_idx * COW_BLOCK_SIZE;
+            if (off >= file_size) continue;
+            uint32_t want = static_cast<uint32_t>(
+                std::min<uint64_t>(COW_BLOCK_SIZE, file_size - off));
+
+            OVERLAPPED ov = {0};
+            ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFFu);
+            ov.OffsetHigh = static_cast<DWORD>(off >> 32);
+            DWORD rd = 0;
+            if (!ReadFile(h_src, block_buf.data(), want, &rd, &ov)) {
+                DWORD err = GetLastError();
+                if (err != ERROR_HANDLE_EOF) {
+                    rc = error_from_win32(err);
+                    break;
+                }
+                rd = 0;
+            }
+            if (rd < want) {
+                std::memset(block_buf.data() + rd, 0, want - rd);
+            }
+            if (!write_all_handle(h_dst, &block_idx, sizeof(block_idx)) ||
+                !write_all_handle(h_dst, &want, sizeof(want)) ||
+                !write_all_handle(h_dst, block_buf.data(), want)) {
+                rc = EIO;
+                break;
+            }
+        }
+    }
+
+    CloseHandle(h_dst);
+    CloseHandle(h_src);
+    if (rc != 0)
+        DeleteFileW(snap_data_path.c_str());
+    return rc;
+}
+
+static int restore_dirty_blocks(HANDLE h_target, const std::wstring &snap_data_path) {
+    HANDLE h_src = CreateFileW(snap_data_path.c_str(), GENERIC_READ,
+                               FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h_src == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+            return 0; // 兼容旧格式无 .snapdata 快照
+        return error_from_win32(err);
+    }
+
+    LARGE_INTEGER total_sz{};
+    if (!GetFileSizeEx(h_src, &total_sz) || total_sz.QuadPart < 0) {
+        CloseHandle(h_src);
+        return EIO;
+    }
+
+    std::vector<uint8_t> block_buf(COW_BLOCK_SIZE);
+    uint64_t pos = 0;
+    const uint64_t end = static_cast<uint64_t>(total_sz.QuadPart);
+    int rc = 0;
+    while (pos < end) {
+        uint64_t block_idx = 0;
+        uint32_t data_len = 0;
+        if (end - pos < sizeof(block_idx) + sizeof(data_len) ||
+            !read_exact_handle(h_src, &block_idx, sizeof(block_idx)) ||
+            !read_exact_handle(h_src, &data_len, sizeof(data_len)) ||
+            data_len > COW_BLOCK_SIZE) {
+            rc = EIO;
+            break;
+        }
+        pos += sizeof(block_idx) + sizeof(data_len);
+        if (end - pos < data_len) {
+            rc = EIO;
+            break;
+        }
+        if (data_len > 0) {
+            if (!read_exact_handle(h_src, block_buf.data(), data_len)) {
+                rc = EIO;
+                break;
+            }
+            pos += data_len;
+            const uint64_t off = block_idx * COW_BLOCK_SIZE;
+            OVERLAPPED ov = {0};
+            ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFFu);
+            ov.OffsetHigh = static_cast<DWORD>(off >> 32);
+            DWORD wr = 0;
+            if (!WriteFile(h_target, block_buf.data(), data_len, &wr, &ov) || wr != data_len) {
+                rc = error_from_win32(GetLastError());
+                break;
+            }
+        }
+    }
+
+    CloseHandle(h_src);
+    return rc;
 }
 
 // 读取元数据
@@ -474,6 +736,7 @@ static int load_meta(const std::wstring &meta_path, uint64_t *size,
 int NtfsBackend::snapshot(const std::wstring &path,
                           const std::wstring &snapshot_name)
 {
+    std::lock_guard<std::mutex> cm_lk(cowmap_mu_);
     std::wstring fp = full_path(path);
     std::wstring cm_path = cowmap_path(fp);
 
@@ -487,7 +750,10 @@ int NtfsBackend::snapshot(const std::wstring &path,
     if (rc != 0) return rc;
 
     // 创建快照目录
-    std::wstring snap_root = root_path_ + L"\\" + SNAP_DIR_PREFIX;
+    std::wstring snap_root = root_path_;
+    if (!snap_root.empty() && snap_root.back() != L'\\')
+        snap_root.push_back(L'\\');
+    snap_root += SNAP_DIR_PREFIX;
     if (GetFileAttributesW(snap_root.c_str()) == INVALID_FILE_ATTRIBUTES) {
         if (!CreateDirectoryW(snap_root.c_str(), nullptr))
             return error_from_win32(GetLastError());
@@ -499,7 +765,6 @@ int NtfsBackend::snapshot(const std::wstring &path,
     }
 
     // 创建子目录（如果 path 包含目录）
-    std::wstring parent_dir = sd;
     size_t slash = path.rfind(L'\\');
     if (slash != std::wstring::npos) {
         std::wstring sub = path.substr(0, slash);
@@ -521,6 +786,11 @@ int NtfsBackend::snapshot(const std::wstring &path,
     if (!CopyFileW(cm_path.c_str(), snap_cm.c_str(), FALSE))
         return error_from_win32(GetLastError());
 
+    // 备份脏块数据，防止快照后再次覆写同块导致回滚内容损坏
+    std::wstring snap_data = sd + L"\\" + path + SNAP_DATA_SUFFIX;
+    rc = save_dirty_blocks(fp, cm_path, st.file_size, snap_data);
+    if (rc != 0) return rc;
+
     // 保存元数据
     std::wstring meta_path = sd + L"\\" + path + SNAP_META_SUFFIX;
     return save_meta(meta_path, st.file_size, st.attributes);
@@ -529,10 +799,12 @@ int NtfsBackend::snapshot(const std::wstring &path,
 int NtfsBackend::rollback(const std::wstring &path,
                           const std::wstring &snapshot_name)
 {
+    std::lock_guard<std::mutex> cm_lk(cowmap_mu_);
     std::wstring fp = full_path(path);
     std::wstring cm_path = cowmap_path(fp);
     std::wstring sd = snap_dir(root_path_, snapshot_name);
     std::wstring snap_cm = sd + L"\\" + path + COWMAP_SUFFIX;
+    std::wstring snap_data = sd + L"\\" + path + SNAP_DATA_SUFFIX;
     std::wstring meta_path = sd + L"\\" + path + SNAP_META_SUFFIX;
 
     // 检查快照是否存在
@@ -545,11 +817,7 @@ int NtfsBackend::rollback(const std::wstring &path,
     int rc = load_meta(meta_path, &snap_size, &snap_attrs);
     if (rc != 0) return rc;
 
-    // 恢复 cowmap
-    if (!CopyFileW(snap_cm.c_str(), cm_path.c_str(), FALSE))
-        return error_from_win32(GetLastError());
-
-    // 恢复文件大小（截断或扩展）
+    // 恢复文件大小与脏块数据（先恢复数据再恢复 cowmap，确保一致）
     HANDLE h = CreateFileW(fp.c_str(),
                            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -566,6 +834,12 @@ int NtfsBackend::rollback(const std::wstring &path,
         return error_from_win32(err);
     }
 
+    rc = restore_dirty_blocks(h, snap_data);
+    if (rc != 0) {
+        CloseHandle(h);
+        return rc;
+    }
+
     // 恢复文件属性
     if (snap_attrs) {
         FILE_BASIC_INFO basic = {0};
@@ -574,6 +848,11 @@ int NtfsBackend::rollback(const std::wstring &path,
     }
 
     CloseHandle(h);
+
+    // 恢复 cowmap
+    if (!CopyFileW(snap_cm.c_str(), cm_path.c_str(), FALSE))
+        return error_from_win32(GetLastError());
+
     return 0;
 }
 
@@ -594,13 +873,22 @@ std::wstring NtfsBackend::base_path() const {
 /* ================================================================ */
 
 std::wstring NtfsBackend::full_path(const std::wstring &relative) const {
-    // 如果 relative 为空，直接返回 root
-    if (relative.empty())
-        return root_path_;
-
     std::wstring result = root_path_;
-    result += L'\\';
-    result += relative;
+    if (!relative.empty()) {
+        if (!result.empty() && result.back() != L'\\')
+            result += L'\\';
+        result += relative;
+    }
+    // 对接近/超过 MAX_PATH 的绝对路径自动加长路径前缀，避免 Win32 260 字符截断
+    if (result.size() >= 240 &&
+        result.compare(0, 4, L"\\\\?\\") != 0 &&
+        result.compare(0, 4, L"\\\\.\\") != 0) {
+        if (result.size() >= 2 && result[0] == L'\\' && result[1] == L'\\') {
+            result = L"\\\\?\\UNC\\" + result.substr(2);
+        } else if (result.size() >= 3 && result[1] == L':' && result[2] == L'\\') {
+            result = L"\\\\?\\" + result;
+        }
+    }
     return result;
 }
 

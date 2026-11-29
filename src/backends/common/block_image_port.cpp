@@ -70,7 +70,7 @@ FileBlockImagePort::FileBlockImagePort(const std::wstring &path, bool readonly)
         }
     }
 #else
-    const int flags = readonly_ ? O_RDONLY : O_RDWR;
+    const int flags = (readonly_ ? O_RDONLY : O_RDWR) | O_CLOEXEC;
     fd_ = ::open(utf8_path_.c_str(), flags);
     if (fd_ >= 0) {
         struct stat st{};
@@ -110,7 +110,7 @@ FileBlockImagePort::FileBlockImagePort(const std::string &utf8_path, bool readon
         }
     }
 #else
-    const int flags = readonly_ ? O_RDONLY : O_RDWR;
+    const int flags = (readonly_ ? O_RDONLY : O_RDWR) | O_CLOEXEC;
     fd_ = ::open(utf8_path_.c_str(), flags);
     if (fd_ >= 0) {
         struct stat st{};
@@ -173,7 +173,11 @@ bool FileBlockImagePort::pread(void *buf, size_t size, uint64_t offset) {
     size_t done = 0;
     while (done < size) {
         ssize_t n = ::pread(fd_, dst + done, size - done, static_cast<off_t>(offset + done));
-        if (n <= 0) return false;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
         done += static_cast<size_t>(n);
     }
     global_io_diagnostics().record_backend_fetch(done);
@@ -207,7 +211,11 @@ bool FileBlockImagePort::pwrite(const void *buf, size_t size, uint64_t offset) {
     size_t done = 0;
     while (done < size) {
         ssize_t n = ::pwrite(fd_, src + done, size - done, static_cast<off_t>(offset + done));
-        if (n <= 0) return false;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
         done += static_cast<size_t>(n);
     }
     return true;

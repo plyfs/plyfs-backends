@@ -2,7 +2,9 @@
 
 > 面向 `plyfs` 的全平台多文件系统 VFS 与压缩包 / 磁盘镜像免解压解析引擎合集（纯 MIT）
 
-[English](README.md) | [安全策略](SECURITY.md) | [贡献指南](CONTRIBUTING.md) | [更新日志](CHANGELOG.md)
+[English](README.md) | [中文](README.zh-CN.md)
+
+[官网](https://plyfs.github.io) | [核心 CLI 仓库](https://github.com/plyfs/plyfs) | [命令行指南](https://github.com/plyfs/plyfs/blob/main/docs/CLI.zh-CN.md) | [安全策略](SECURITY.md) | [贡献指南](CONTRIBUTING.md) | [更新日志](CHANGELOG.md)
 
 > **只想直接使用现成命令行工具（`plyfs` / `plyfs.exe`）与 MIT / Full-GPL 发行包？** 请直达 [**plyfs Releases**](https://github.com/plyfs/plyfs/releases)。本仓（`plyfs-backends`）提供基于 `plyfs::plyfs` 的纯 MIT 解析器库。
 

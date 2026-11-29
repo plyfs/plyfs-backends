@@ -2,7 +2,9 @@
 
 > Cross-Platform Multi-FS VFS & Zero-Extraction Archive / Disk-Image / Remote Block Engines for `plyfs` (Pure MIT)
 
-[中文文档](README.zh-CN.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
+[English](README.md) | [中文](README.zh-CN.md)
+
+[Website](https://plyfs.github.io) | [Core CLI](https://github.com/plyfs/plyfs) | [CLI Guide](https://github.com/plyfs/plyfs/blob/main/docs/CLI.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
 > **Looking for ready-to-run CLI tools (`plyfs` / `plyfs.exe`) and prebuilt MIT / Full-GPL archives?** Head directly to [**plyfs Releases**](https://github.com/plyfs/plyfs/releases). This repository (`plyfs-backends`) holds the pure-MIT C++ parser library linking `plyfs::plyfs`.
 

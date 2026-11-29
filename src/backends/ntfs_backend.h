@@ -10,6 +10,7 @@
 #pragma once
 #include "vfsbridge/backend.h"
 #include <windows.h>
+#include <mutex>
 #include <string>
 
 class NtfsBackend : public Backend {
@@ -57,4 +58,5 @@ private:
                        DWORD flags = FILE_FLAG_BACKUP_SEMANTICS) const;
 
     std::wstring root_path_;
+    mutable std::mutex cowmap_mu_;
 };

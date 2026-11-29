@@ -1824,7 +1824,11 @@ bool pread_exact_fd(int fd, void *buf, size_t len, uint64_t off) noexcept {
     size_t done = 0;
     while (done < len) {
         const ssize_t n = ::pread(fd, dst + done, len - done, static_cast<off_t>(off + done));
-        if (n <= 0) return false;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
         done += static_cast<size_t>(n);
     }
     return true;
@@ -1835,7 +1839,11 @@ bool pwrite_exact_fd(int fd, const void *buf, size_t len, uint64_t off) noexcept
     size_t done = 0;
     while (done < len) {
         const ssize_t n = ::pwrite(fd, src + done, len - done, static_cast<off_t>(off + done));
-        if (n <= 0) return false;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
         done += static_cast<size_t>(n);
     }
     return true;
