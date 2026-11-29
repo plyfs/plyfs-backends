@@ -6,7 +6,7 @@
 
 > **只想直接使用现成命令行工具（`plyfs` / `plyfs.exe`）与 MIT / Full-GPL 发行包？** 请直达 [**plyfs Releases**](https://github.com/plyfs/plyfs/releases)。本仓（`plyfs-backends`）提供基于 `plyfs::plyfs` 的纯 MIT 解析器库。
 
-![plyfs Wave-1 实机命令行演示](assets/demo-wave1.gif)
+![plyfs 实机演示（Animated WebP）](assets/demo-wave1.webp)
 
 `plyfs-backends` 提供零 GPL 污染（MIT / BSD / 0BSD / Unlicense）的跨平台文件系统与容器层解析库，基于 `plyfs::plyfs` 构建，不含 WinFsp、Dokan、DwarFS、`ntfs-3g` 或 `fuse2fs`。
 

@@ -6,7 +6,7 @@
 
 > **Looking for ready-to-run CLI tools (`plyfs` / `plyfs.exe`) and prebuilt MIT / Full-GPL archives?** Head directly to [**plyfs Releases**](https://github.com/plyfs/plyfs/releases). This repository (`plyfs-backends`) holds the pure-MIT C++ parser library linking `plyfs::plyfs`.
 
-![plyfs Wave-1 Live Demo](assets/demo-wave1.gif)
+![plyfs Live Demo (Animated WebP)](assets/demo-wave1.webp)
 
 `plyfs-backends` packages pure-permissive (MIT / BSD / 0BSD / Unlicense) read-only filesystem and container engines linking `plyfs::plyfs`, without WinFsp, Dokany, DwarFS, `ntfs-3g`, or `fuse2fs`.
 
