@@ -16,6 +16,21 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(
+        $<$<CONFIG:Release>:-ffunction-sections>
+        $<$<CONFIG:Release>:-fdata-sections>
+    )
+    if(APPLE)
+        add_link_options($<$<CONFIG:Release>:-Wl,-dead_strip>)
+    else()
+        add_link_options(
+            $<$<CONFIG:Release>:-Wl,--gc-sections>
+            $<$<CONFIG:Release>:-Wl,-s>
+        )
+    endif()
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/src/backends/common/posix_image_factory.h")
     set(UNIONFS_ROOT "${CMAKE_CURRENT_LIST_DIR}")
 else()
