@@ -15,7 +15,7 @@
  */
 
 #pragma once
-#include "../gitfs/git_process.h"
+#include "gitfs/git_process.h"
 #include "git_shared_cache.h"
 #include <atomic>
 #include <array>

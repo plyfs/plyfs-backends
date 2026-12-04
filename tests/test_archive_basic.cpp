@@ -21,8 +21,8 @@
 #include <zlib.h>
 #include <zstd.h>
 
-#include "../src/backends/archive_basic/archive_basic_backend.h"
-#include "../src/vfsbridge/vfsbridge.h"
+#include "backends/archive_basic/archive_basic_backend.h"
+#include "vfsbridge/vfsbridge.h"
 
 #include <algorithm>
 #include <cerrno>
