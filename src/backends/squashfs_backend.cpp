@@ -240,7 +240,10 @@ bool SquashFSBackend::build_index() {
 
     stack.push_back({L"", root_iid});
 
-    // 递归遍历
+    // 递归遍历（PL01: 条目数安全诊断上限，防止病态镜像 OOM）
+    constexpr size_t kSquashfsWarnEntries = 200000;
+    constexpr size_t kSquashfsMaxEntries = 2000000;
+    bool warned_large = false;
     char namebuf[256];
     while (!stack.empty()) {
         DirStack cur = stack.back();
@@ -294,7 +297,21 @@ bool SquashFSBackend::build_index() {
                 }
             }
 
+            if (entries_.size() >= kSquashfsMaxEntries) {
+                fprintf(stderr,
+                        "[squashfs] 索引条目达到安全上限 (%zu)，已中止索引构建以避免内存耗尽\n",
+                        kSquashfsMaxEntries);
+                entries_.clear();
+                index_built_ = false;
+                return false;
+            }
             entries_[full] = se;
+            if (!warned_large && entries_.size() >= kSquashfsWarnEntries) {
+                warned_large = true;
+                fprintf(stderr,
+                        "[squashfs] 警告: 镜像条目数已超过 %zu，全量目录树索引将占用较高内存\n",
+                        kSquashfsWarnEntries);
+            }
 
             // 如果是目录，加入栈继续遍历
             if (is_dir) {
