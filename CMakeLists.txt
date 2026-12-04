@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(plyfs_backends
-    VERSION 0.2.0
+    VERSION 0.2.1
     LANGUAGES C CXX
 )
 
@@ -44,6 +44,8 @@ option(PLYFS_BACKENDS_INSTALL "Install plyfs_backends artifacts and CMake config
 find_package(plyfs REQUIRED CONFIG)
 find_package(Threads REQUIRED)
 find_package(ZLIB QUIET)
+find_path(LIBSSH2_INCLUDE_DIR NAMES libssh2.h)
+find_library(LIBSSH2_LIBRARY NAMES ssh2 libssh2)
 include(GNUInstallDirs)
 
 set(PLYFS_BACKENDS_SOURCES
@@ -55,6 +57,7 @@ set(PLYFS_BACKENDS_SOURCES
     "${UNIONFS_ROOT}/src/backends/common/android_container.cpp"
     "${UNIONFS_ROOT}/src/backends/common/dmg_container.cpp"
     "${UNIONFS_ROOT}/src/backends/common/posix_image_factory.cpp"
+    "${UNIONFS_ROOT}/src/backends/sftp/sftp_uri.cpp"
     "${UNIONFS_ROOT}/src/backends/iso/iso9660_fs.cpp"
     "${UNIONFS_ROOT}/src/backends/udf/udf_fs.cpp"
     "${UNIONFS_ROOT}/src/backends/asar/asar_fs.cpp"
@@ -65,11 +68,16 @@ set(PLYFS_BACKENDS_SOURCES
     "${UNIONFS_ROOT}/src/backends/exfat/exfat_fs.cpp"
     "${UNIONFS_ROOT}/src/backends/apfs/apfs_fs.cpp"
 )
+if(LIBSSH2_INCLUDE_DIR AND LIBSSH2_LIBRARY)
+    list(APPEND PLYFS_BACKENDS_SOURCES
+        "${UNIONFS_ROOT}/src/backends/sftp/sftp_fs.cpp"
+    )
+endif()
 
 # 边界检查：确保不引入 GPL 组件、archive(Win32) 或 Win32 前端目录
 foreach(_s IN LISTS PLYFS_BACKENDS_SOURCES)
     file(RELATIVE_PATH _rel "${UNIONFS_ROOT}" "${_s}")
-    if(NOT _rel MATCHES "^src/backends/(common|iso|udf|asar|erofs|f2fs|wim|ext2|exfat|apfs)/")
+    if(NOT _rel MATCHES "^src/backends/(common|sftp|iso|udf|asar|erofs|f2fs|wim|ext2|exfat|apfs)/")
         message(FATAL_ERROR "plyfs-backends-only 包含越界源文件: ${_s}")
     endif()
 endforeach()
@@ -89,6 +97,11 @@ target_link_libraries(plyfs_backends PUBLIC
     Threads::Threads
     ${CMAKE_DL_LIBS}
 )
+if(LIBSSH2_INCLUDE_DIR AND LIBSSH2_LIBRARY)
+    target_include_directories(plyfs_backends PRIVATE "${LIBSSH2_INCLUDE_DIR}")
+    target_link_libraries(plyfs_backends PUBLIC "${LIBSSH2_LIBRARY}")
+    target_compile_definitions(plyfs_backends PUBLIC PLYFS_BACKENDS_HAS_SFTP=1)
+endif()
 
 if(PLYFS_BACKENDS_INSTALL)
     include(CMakePackageConfigHelpers)
@@ -101,6 +114,10 @@ if(PLYFS_BACKENDS_INSTALL)
                   "${UNIONFS_ROOT}/src/backends/common/dmg_container.h"
                   "${UNIONFS_ROOT}/src/backends/common/io_diagnostics.h"
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/plyfs_backends/common"
+    )
+    install(FILES "${UNIONFS_ROOT}/src/backends/sftp/sftp_uri.h"
+                  "${UNIONFS_ROOT}/src/backends/sftp/sftp_fs.h"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/plyfs_backends/sftp"
     )
     install(TARGETS plyfs_backends
         EXPORT plyfs_backendsTargets
