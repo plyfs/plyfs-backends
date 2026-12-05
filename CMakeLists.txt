@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(plyfs_backends
-    VERSION 0.3.0
+    VERSION 0.3.1
     LANGUAGES C CXX
 )
 
