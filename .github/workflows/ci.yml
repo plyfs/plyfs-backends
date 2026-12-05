@@ -15,7 +15,7 @@ jobs:
           path: deps/plyfs
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build zlib1g-dev
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build zlib1g-dev libzstd-dev
       - name: Build & install plyfs
         run: |
           GEN="Unix Makefiles"; if command -v ninja >/dev/null 2>&1; then GEN="Ninja"; fi

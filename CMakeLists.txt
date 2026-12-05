@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(plyfs_backends
-    VERSION 0.2.3
+    VERSION 0.2.5
     LANGUAGES C CXX
 )
 
@@ -40,12 +40,29 @@ endif()
 
 option(PLYFS_BACKENDS_BUILD_TESTS "Build plyfs_backends Linux verification tests" ON)
 option(PLYFS_BACKENDS_INSTALL "Install plyfs_backends artifacts and CMake config" ON)
+option(PLYFS_BACKENDS_BUILD_CLI "Build cross-platform zero-FUSE plyfs-inspect CLI" ON)
+option(PLYFS_BACKENDS_STATIC "Link plyfs-inspect statically (for musl static bundles)" OFF)
+option(PLYFS_BACKENDS_ENABLE_ZSTD "Enable libzstd support for Btrfs zstd extents" ON)
+option(PLYFS_BACKENDS_ENABLE_SFTP "Enable optional libssh2 SFTP backend if installed" ON)
 
 find_package(plyfs REQUIRED CONFIG)
 find_package(Threads REQUIRED)
-find_package(ZLIB QUIET)
-find_path(LIBSSH2_INCLUDE_DIR NAMES libssh2.h)
-find_library(LIBSSH2_LIBRARY NAMES ssh2 libssh2)
+if(PLYFS_BACKENDS_STATIC AND NOT APPLE)
+    set(ZLIB_USE_STATIC_LIBS ON)
+endif()
+find_package(ZLIB REQUIRED)
+if(PLYFS_BACKENDS_ENABLE_ZSTD)
+    if(PLYFS_BACKENDS_STATIC AND NOT APPLE)
+        find_library(ZSTD_LIBRARY NAMES libzstd.a zstd)
+    else()
+        find_library(ZSTD_LIBRARY NAMES zstd libzstd)
+    endif()
+    find_path(ZSTD_INCLUDE_DIR NAMES zstd.h)
+endif()
+if(PLYFS_BACKENDS_ENABLE_SFTP)
+    find_path(LIBSSH2_INCLUDE_DIR NAMES libssh2.h)
+    find_library(LIBSSH2_LIBRARY NAMES ssh2 libssh2)
+endif()
 include(GNUInstallDirs)
 
 set(PLYFS_BACKENDS_SOURCES
@@ -67,6 +84,8 @@ set(PLYFS_BACKENDS_SOURCES
     "${UNIONFS_ROOT}/src/backends/ext2/ext2_fs.cpp"
     "${UNIONFS_ROOT}/src/backends/exfat/exfat_fs.cpp"
     "${UNIONFS_ROOT}/src/backends/apfs/apfs_fs.cpp"
+    "${UNIONFS_ROOT}/src/backends/btrfs/btrfs_fs.cpp"
+    "${UNIONFS_ROOT}/src/backends/xfs/xfs_fs.cpp"
 )
 if(LIBSSH2_INCLUDE_DIR AND LIBSSH2_LIBRARY)
     list(APPEND PLYFS_BACKENDS_SOURCES
@@ -77,7 +96,7 @@ endif()
 # 边界检查：确保不引入 GPL 组件、archive(Win32) 或 Win32 前端目录
 foreach(_s IN LISTS PLYFS_BACKENDS_SOURCES)
     file(RELATIVE_PATH _rel "${UNIONFS_ROOT}" "${_s}")
-    if(NOT _rel MATCHES "^src/backends/(common|sftp|iso|udf|asar|erofs|f2fs|wim|ext2|exfat|apfs)/")
+    if(NOT _rel MATCHES "^src/backends/(common|sftp|iso|udf|asar|erofs|f2fs|wim|ext2|exfat|apfs|btrfs|xfs)/")
         message(FATAL_ERROR "plyfs-backends-only 包含越界源文件: ${_s}")
     endif()
 endforeach()
@@ -90,17 +109,56 @@ target_include_directories(plyfs_backends PUBLIC
     $<BUILD_INTERFACE:${UNIONFS_ROOT}/src/backends>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/plyfs_backends>
 )
-target_compile_definitions(plyfs_backends PRIVATE _DEFAULT_SOURCE)
+target_compile_definitions(plyfs_backends PRIVATE _DEFAULT_SOURCE PLYFS_HAVE_ZLIB_HEADER=1)
 target_compile_options(plyfs_backends PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(plyfs_backends PUBLIC
     plyfs::plyfs
+    ZLIB::ZLIB
     Threads::Threads
     ${CMAKE_DL_LIBS}
 )
+if(ZSTD_INCLUDE_DIR AND ZSTD_LIBRARY)
+    target_include_directories(plyfs_backends PRIVATE "${ZSTD_INCLUDE_DIR}")
+    target_link_libraries(plyfs_backends PUBLIC "${ZSTD_LIBRARY}")
+    target_compile_definitions(plyfs_backends PRIVATE PLYFS_HAVE_ZSTD_HEADER=1 FASTFS_HAVE_ZSTD_HEADER=1)
+else()
+    target_compile_definitions(plyfs_backends PRIVATE PLYFS_BTRFS_NO_ZSTD=1)
+endif()
 if(LIBSSH2_INCLUDE_DIR AND LIBSSH2_LIBRARY)
     target_include_directories(plyfs_backends PRIVATE "${LIBSSH2_INCLUDE_DIR}")
     target_link_libraries(plyfs_backends PUBLIC "${LIBSSH2_LIBRARY}")
     target_compile_definitions(plyfs_backends PUBLIC PLYFS_BACKENDS_HAS_SFTP=1)
+endif()
+
+set(_PLYFS_INSPECT_SRC "")
+if(EXISTS "${UNIONFS_ROOT}/tools/plyfs_inspect_main.cpp")
+    set(_PLYFS_INSPECT_SRC "${UNIONFS_ROOT}/tools/plyfs_inspect_main.cpp")
+elseif(EXISTS "${CMAKE_CURRENT_LIST_DIR}/tools/plyfs_inspect_main.cpp")
+    set(_PLYFS_INSPECT_SRC "${CMAKE_CURRENT_LIST_DIR}/tools/plyfs_inspect_main.cpp")
+endif()
+
+if(PLYFS_BACKENDS_BUILD_CLI AND _PLYFS_INSPECT_SRC)
+    add_executable(plyfs-inspect "${_PLYFS_INSPECT_SRC}")
+    target_compile_options(plyfs-inspect PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(plyfs-inspect PRIVATE plyfs_backends::plyfs_backends)
+    if(PLYFS_BACKENDS_STATIC AND NOT APPLE)
+        target_link_options(plyfs-inspect PRIVATE -static)
+    elseif(APPLE)
+        set_target_properties(plyfs-inspect PROPERTIES
+            INSTALL_RPATH "@loader_path/../${CMAKE_INSTALL_LIBDIR}"
+            BUILD_WITH_INSTALL_RPATH OFF
+        )
+    else()
+        set_target_properties(plyfs-inspect PROPERTIES
+            INSTALL_RPATH "\$ORIGIN/../${CMAKE_INSTALL_LIBDIR}"
+            BUILD_WITH_INSTALL_RPATH OFF
+        )
+    endif()
+    if(PLYFS_BACKENDS_INSTALL)
+        install(TARGETS plyfs-inspect
+            RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+        )
+    endif()
 endif()
 
 if(PLYFS_BACKENDS_INSTALL)

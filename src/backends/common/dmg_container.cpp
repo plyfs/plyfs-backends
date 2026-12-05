@@ -11,6 +11,9 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#ifdef PLYFS_HAVE_ZLIB_HEADER
+#include <zlib.h>
+#endif
 #endif
 
 #include <algorithm>
@@ -118,10 +121,18 @@ struct DmgCodecApi {
                 return h ? ::dlsym(h, sym) : nullptr;
             };
 #ifdef __APPLE__
+#ifdef PLYFS_HAVE_ZLIB_HEADER
+            api.z_uncompress = ::uncompress;
+#else
             api.z_uncompress = reinterpret_cast<ZlibUncompressFn>(load_posix("libz.1.dylib", "libz.dylib", "uncompress"));
+#endif
             api.bz2_decomp = reinterpret_cast<Bz2DecompressFn>(load_posix("libbz2.1.0.dylib", "libbz2.dylib", "BZ2_bzBuffToBuffDecompress"));
 #else
+#ifdef PLYFS_HAVE_ZLIB_HEADER
+            api.z_uncompress = ::uncompress;
+#else
             api.z_uncompress = reinterpret_cast<ZlibUncompressFn>(load_posix("libz.so.1", "libz.so", "uncompress"));
+#endif
             api.bz2_decomp = reinterpret_cast<Bz2DecompressFn>(load_posix("libbz2.so.1", "libbz2.so", "BZ2_bzBuffToBuffDecompress"));
 #endif
 #endif

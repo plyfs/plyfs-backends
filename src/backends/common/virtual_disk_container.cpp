@@ -13,6 +13,12 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#ifdef PLYFS_HAVE_ZLIB_HEADER
+#include <zlib.h>
+#endif
+#ifdef PLYFS_HAVE_ZSTD_HEADER
+#include <zstd.h>
+#endif
 #endif
 
 namespace unionfs_backends {
@@ -241,6 +247,18 @@ struct DynPosixCodecApi {
 
 bool qcow2_decompress_raw_deflate(const uint8_t *src, size_t src_len,
                                   uint8_t *dst, size_t dst_len) {
+#ifdef PLYFS_HAVE_ZLIB_HEADER
+    z_stream strm{};
+    strm.next_in = const_cast<Bytef *>(reinterpret_cast<const Bytef *>(src));
+    strm.avail_in = static_cast<uInt>(src_len);
+    strm.next_out = reinterpret_cast<Bytef *>(dst);
+    strm.avail_out = static_cast<uInt>(dst_len);
+    if (::inflateInit2(&strm, -15) != Z_OK)
+        return false;
+    const int rc = ::inflate(&strm, Z_FINISH);
+    ::inflateEnd(&strm);
+    return (rc == Z_STREAM_END || (rc == Z_OK && strm.total_out == dst_len));
+#else
     auto &api = DynPosixCodecApi::get();
     if (!api.zlib_ok)
         return false;
@@ -254,15 +272,21 @@ bool qcow2_decompress_raw_deflate(const uint8_t *src, size_t src_len,
     const int rc = api.inflate(&strm, 4 /* Z_FINISH */);
     api.inflateEnd(&strm);
     return (rc == 1 || (rc == 0 && strm.total_out == dst_len));
+#endif
 }
 
 bool qcow2_decompress_zstd(const uint8_t *src, size_t src_len,
                            uint8_t *dst, size_t dst_len) {
+#ifdef PLYFS_HAVE_ZSTD_HEADER
+    const size_t res = ::ZSTD_decompress(dst, dst_len, src, src_len);
+    return !::ZSTD_isError(res) && res == dst_len;
+#else
     auto &api = DynPosixCodecApi::get();
     if (!api.zstd_ok)
         return false;
     const size_t res = api.zstd_decompress(dst, dst_len, src, src_len);
     return !api.zstd_is_error(res) && res == dst_len;
+#endif
 }
 #endif
 

@@ -5,7 +5,9 @@
 #include <cstring>
 #include <limits>
 #include <zlib.h>
+#if !defined(PLYFS_BTRFS_NO_ZSTD)
 #include <zstd.h>
+#endif
 
 namespace btrfs_backend {
 namespace {
@@ -136,6 +138,13 @@ bool decompress_zlib(const uint8_t *src, size_t src_len,
 
 bool decompress_zstd(const uint8_t *src, size_t src_len,
                      std::vector<uint8_t> *dst, size_t expected_len) {
+#if defined(PLYFS_BTRFS_NO_ZSTD)
+    (void)src;
+    (void)src_len;
+    (void)dst;
+    (void)expected_len;
+    return false;
+#else
     if (expected_len > kMaxCompressedExtentBytes || src_len > kMaxCompressedExtentBytes)
         return false;
     dst->assign(expected_len, 0);
@@ -188,6 +197,7 @@ bool decompress_zstd(const uint8_t *src, size_t src_len,
         return false;
     dst->resize(out_pos);
     return true;
+#endif
 }
 
 std::vector<std::string> split_path(const char *path) {
