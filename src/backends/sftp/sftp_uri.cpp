@@ -273,6 +273,30 @@ bool apply_option_kv(const std::string &raw_key,
             if (error_out) *error_out = "sftp uri: follow_symlinks must be boolean";
             return false;
         }
+    } else if (key == "rw") {
+        bool rw = false;
+        if (!parse_bool_str(val, &rw)) {
+            if (error_out) *error_out = "sftp uri: rw must be boolean";
+            return false;
+        }
+        out->read_only = !rw;
+    } else if (key == "ro") {
+        bool ro = true;
+        if (!parse_bool_str(val, &ro)) {
+            if (error_out) *error_out = "sftp uri: ro must be boolean";
+            return false;
+        }
+        out->read_only = ro;
+    } else if (key == "mode") {
+        const std::string lv = to_lower_ascii(trim_ascii(val));
+        if (lv == "rw" || lv == "readwrite") {
+            out->read_only = false;
+        } else if (lv == "ro" || lv == "readonly") {
+            out->read_only = true;
+        } else {
+            if (error_out) *error_out = "sftp uri: mode must be ro|readonly|rw|readwrite";
+            return false;
+        }
     } else if (key == "pool_size") {
         if (!parse_u32_range(val, 1, 8, &out->pool_size)) {
             if (error_out) *error_out = "sftp uri: pool_size must be in [1, 8]";

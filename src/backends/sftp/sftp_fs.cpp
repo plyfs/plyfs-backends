@@ -506,6 +506,20 @@ std::string join_remote_path(const std::string &root, const std::string &rel) {
     return root + "/" + rel;
 }
 
+std::string parent_rel_path(const std::string &rel) {
+    const size_t slash = rel.rfind('/');
+    if (slash == std::string::npos) return {};
+    return rel.substr(0, slash);
+}
+
+bool matches_rel_or_descendant(const std::string &candidate, const std::string &prefix) {
+    if (prefix.empty()) return true;
+    return candidate == prefix ||
+           (candidate.size() > prefix.size() &&
+            candidate.compare(0, prefix.size(), prefix) == 0 &&
+            candidate[prefix.size()] == '/');
+}
+
 int map_sftp_fx_to_errno(unsigned long fx) noexcept {
     switch (fx) {
     case LIBSSH2_FX_OK:
@@ -513,10 +527,16 @@ int map_sftp_fx_to_errno(unsigned long fx) noexcept {
     case LIBSSH2_FX_NO_SUCH_FILE:
     case LIBSSH2_FX_NO_SUCH_PATH:
     case LIBSSH2_FX_INVALID_FILENAME:     return ENOENT;
-    case LIBSSH2_FX_PERMISSION_DENIED:    return EACCES;
+    case LIBSSH2_FX_PERMISSION_DENIED:
+    case LIBSSH2_FX_LOCK_CONFLICT:        return EACCES;
+    case LIBSSH2_FX_WRITE_PROTECT:        return EROFS;
+    case LIBSSH2_FX_NO_SPACE_ON_FILESYSTEM:
+    case LIBSSH2_FX_QUOTA_EXCEEDED:       return ENOSPC;
+    case LIBSSH2_FX_DIR_NOT_EMPTY:        return ENOTEMPTY;
     case LIBSSH2_FX_NOT_A_DIRECTORY:      return ENOTDIR;
     case LIBSSH2_FX_OP_UNSUPPORTED:       return ENOTSUP;
     case LIBSSH2_FX_FILE_ALREADY_EXISTS:  return EEXIST;
+    case LIBSSH2_FX_LINK_LOOP:            return ELOOP;
     default:                              return EIO;
     }
 }
@@ -739,8 +759,10 @@ struct SftpFs::Impl {
     struct OpenFile {
         std::string rel_path;
         std::string remote_path;
+        mutable std::mutex mu;
         uint64_t size = 0;
         int64_t mtime_ns = 0;
+        bool writeable = false;
     };
 
     // Telemetry counters
@@ -867,10 +889,10 @@ struct SftpFs::Impl {
         pool_cv.notify_one();
     }
 
-    // Executes an SFTP op against a pooled session, transparently reconnecting once on transport failure.
-    // Callback returns {errno_code, transport_failed}.
+    // Executes an SFTP op against a pooled session; optionally reconnects once on transport failure.
+    // Callback returns {errno_code, transport_failed}. Non-idempotent mutations must pass allow_retry=false.
     template <typename Fn>
-    int run_with_reconnect(Fn &&fn) {
+    int run_once_or_reconnect(Fn &&fn, bool allow_retry) {
         std::string err;
         auto sess = borrow_session(&err);
         if (!sess) return EIO;
@@ -881,10 +903,15 @@ struct SftpFs::Impl {
             return res.first;
         }
 
-        // Discard broken session and attempt 1 fresh reconnect
+        // Discard broken session
         sess->dead = true;
         return_session(std::move(sess));
 
+        if (!allow_retry) {
+            return res.first ? res.first : EIO;
+        }
+
+        // Attempt 1 fresh reconnect (only for idempotent ops)
         reconnects.fetch_add(1, std::memory_order_relaxed);
         auto fresh = borrow_session(&err);
         if (!fresh) return EIO;
@@ -895,6 +922,143 @@ struct SftpFs::Impl {
         }
         return_session(std::move(fresh));
         return retry_res.first;
+    }
+
+    template <typename Fn>
+    int run_with_reconnect(Fn &&fn) {
+        return run_once_or_reconnect(std::forward<Fn>(fn), true);
+    }
+
+    void evict_idle_handles_for(const std::string &remote_path) {
+        std::lock_guard<std::mutex> lk(pool_mu);
+        for (auto &sess : idle_sessions) {
+            if (sess) {
+                sess->evict_handle(remote_path);
+            }
+        }
+    }
+
+    void invalidate_meta_caches(const std::string &rel_path) {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        if (auto sit = stat_map.find(rel_path); sit != stat_map.end()) {
+            stat_lru.erase(sit->second.lru_it);
+            stat_map.erase(sit);
+        }
+        const std::string parent = parent_rel_path(rel_path);
+        if (auto dit = dir_map.find(parent); dit != dir_map.end()) {
+            dir_lru.erase(dit->second.lru_it);
+            dir_map.erase(dit);
+        }
+    }
+
+    void invalidate_path_caches(const std::string &rel_path, bool is_tree = false) {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        const std::string parent = parent_rel_path(rel_path);
+        if (auto pdit = dir_map.find(parent); pdit != dir_map.end()) {
+            dir_lru.erase(pdit->second.lru_it);
+            dir_map.erase(pdit);
+        }
+
+        if (!is_tree) {
+            if (auto sit = stat_map.find(rel_path); sit != stat_map.end()) {
+                stat_lru.erase(sit->second.lru_it);
+                stat_map.erase(sit);
+            }
+            if (auto dit = dir_map.find(rel_path); dit != dir_map.end()) {
+                dir_lru.erase(dit->second.lru_it);
+                dir_map.erase(dit);
+            }
+            for (auto bit = block_map.begin(); bit != block_map.end();) {
+                if (bit->first.rel_path == rel_path) {
+                    block_cache_bytes -= bit->second.bytes.size();
+                    block_lru.erase(bit->second.lru_it);
+                    bit = block_map.erase(bit);
+                } else {
+                    ++bit;
+                }
+            }
+            return;
+        }
+
+        if (rel_path.empty()) {
+            stat_map.clear();
+            stat_lru.clear();
+            dir_map.clear();
+            dir_lru.clear();
+            block_map.clear();
+            block_lru.clear();
+            block_cache_bytes = 0;
+            return;
+        }
+
+        for (auto sit = stat_map.begin(); sit != stat_map.end();) {
+            if (matches_rel_or_descendant(sit->first, rel_path)) {
+                stat_lru.erase(sit->second.lru_it);
+                sit = stat_map.erase(sit);
+            } else {
+                ++sit;
+            }
+        }
+        for (auto dit = dir_map.begin(); dit != dir_map.end();) {
+            if (matches_rel_or_descendant(dit->first, rel_path)) {
+                dir_lru.erase(dit->second.lru_it);
+                dit = dir_map.erase(dit);
+            } else {
+                ++dit;
+            }
+        }
+        for (auto bit = block_map.begin(); bit != block_map.end();) {
+            if (matches_rel_or_descendant(bit->first.rel_path, rel_path)) {
+                block_cache_bytes -= bit->second.bytes.size();
+                block_lru.erase(bit->second.lru_it);
+                bit = block_map.erase(bit);
+            } else {
+                ++bit;
+            }
+        }
+    }
+
+    void invalidate_write_caches(const std::string &rel_path, uint64_t offset, size_t size) {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        if (auto sit = stat_map.find(rel_path); sit != stat_map.end()) {
+            stat_lru.erase(sit->second.lru_it);
+            stat_map.erase(sit);
+        }
+        const std::string parent = parent_rel_path(rel_path);
+        if (auto dit = dir_map.find(parent); dit != dir_map.end()) {
+            dir_lru.erase(dit->second.lru_it);
+            dir_map.erase(dit);
+        }
+        if (size == 0 || block_map.empty()) return;
+
+        const uint64_t bsz = static_cast<uint64_t>(block_size);
+        const uint64_t first_blk = offset / bsz;
+        const uint64_t end_off = offset + static_cast<uint64_t>(size) - 1ULL;
+        const uint64_t last_blk = (end_off >= offset) ? (end_off / bsz) : (UINT64_MAX / bsz);
+
+        if (last_blk - first_blk < block_map.size()) {
+            for (uint64_t blk = first_blk;; ++blk) {
+                auto bit = block_map.find(BlockKey{rel_path, blk});
+                if (bit != block_map.end()) {
+                    block_cache_bytes -= bit->second.bytes.size();
+                    block_lru.erase(bit->second.lru_it);
+                    block_map.erase(bit);
+                }
+                if (blk == last_blk) break;
+            }
+        } else {
+            for (auto bit = block_map.begin(); bit != block_map.end();) {
+                if (bit->first.rel_path == rel_path &&
+                    bit->first.block_index >= first_blk &&
+                    bit->first.block_index <= last_blk) {
+                    block_cache_bytes -= bit->second.bytes.size();
+                    block_lru.erase(bit->second.lru_it);
+                    bit = block_map.erase(bit);
+                } else {
+                    ++bit;
+                }
+            }
+        }
     }
 
     bool init_connection() {
@@ -1092,16 +1256,21 @@ struct SftpFs::Impl {
         return rc_errno;
     }
 
-    int fetch_block(const OpenFile &file, uint64_t block_idx, std::vector<uint8_t> *out_block) {
-        const BlockKey key{file.rel_path, block_idx};
+    int fetch_block(const std::string &rel_path,
+                    const std::string &remote_path,
+                    uint64_t file_size,
+                    int64_t mtime_ns,
+                    uint64_t block_idx,
+                    std::vector<uint8_t> *out_block) {
+        const BlockKey key{rel_path, block_idx};
         const uint64_t now = monotonic_ms();
         {
             std::lock_guard<std::mutex> lk(cache_mu);
             if (max_block_cache_bytes > 0) {
                 auto it = block_map.find(key);
                 if (it != block_map.end() &&
-                    it->second.file_size == file.size &&
-                    it->second.mtime_ns == file.mtime_ns) {
+                    it->second.file_size == file_size &&
+                    it->second.mtime_ns == mtime_ns) {
                     it->second.last_access_ms = now;
                     block_lru.splice(block_lru.begin(), block_lru, it->second.lru_it);
                     block_hits.fetch_add(1, std::memory_order_relaxed);
@@ -1120,7 +1289,7 @@ struct SftpFs::Impl {
             for (int handle_try = 0; handle_try < 2; ++handle_try) {
                 int lerr = 0;
                 unsigned long fx = LIBSSH2_FX_OK;
-                LIBSSH2_SFTP_HANDLE *h = sess.acquire_file_handle(file.remote_path, &lerr, &fx);
+                LIBSSH2_SFTP_HANDLE *h = sess.acquire_file_handle(remote_path, &lerr, &fx);
                 if (!h) {
                     if (is_transport_libssh2_error(lerr)) return {EIO, true};
                     return {map_sftp_fx_to_errno(fx), false};
@@ -1145,7 +1314,7 @@ struct SftpFs::Impl {
                     }
                     // Possibly stale cached handle; evict and reopen once
                     if (handle_try == 0) {
-                        sess.evict_handle(file.remote_path);
+                        sess.evict_handle(remote_path);
                         stale_handle = true;
                         break;
                     }
@@ -1163,7 +1332,7 @@ struct SftpFs::Impl {
 
         {
             std::lock_guard<std::mutex> lk(cache_mu);
-            put_block_cache_locked(key, buf, file.size, file.mtime_ns, monotonic_ms());
+            put_block_cache_locked(key, buf, file_size, mtime_ns, monotonic_ms());
         }
         *out_block = std::move(buf);
         return 0;
@@ -1235,7 +1404,7 @@ int SftpFs::open(const char *path, bool writeable, void **fh_out) {
     if (!fh_out) return EINVAL;
     *fh_out = nullptr;
     if (!is_open()) return EIO;
-    if (writeable) return EROFS;
+    if (writeable && is_readonly()) return EROFS;
 
     std::string rel;
     if (!normalize_rel_path(path, &rel)) return ENOENT;
@@ -1245,17 +1414,60 @@ int SftpFs::open(const char *path, bool writeable, void **fh_out) {
     if (rc != 0) return rc;
     if (st.is_dir) return EISDIR;
 
-    auto *handle = new Impl::OpenFile{
-        rel,
-        join_remote_path(impl_->resolved_root, rel),
-        st.size,
-        st.mtime_ns
-    };
+    auto *handle = new Impl::OpenFile();
+    handle->rel_path = rel;
+    handle->remote_path = join_remote_path(impl_->resolved_root, rel);
+    handle->size = st.size;
+    handle->mtime_ns = st.mtime_ns;
+    handle->writeable = writeable;
     *fh_out = handle;
     return 0;
 }
 
-int SftpFs::create(const char *, uint32_t, void **) { return EROFS; }
+int SftpFs::create(const char *path, uint32_t mode, void **fh_out) {
+    if (!fh_out) return EINVAL;
+    *fh_out = nullptr;
+    if (!is_open()) return EIO;
+    if (is_readonly()) return EROFS;
+
+    std::string rel;
+    if (!normalize_rel_path(path, &rel)) return ENOENT;
+    if (rel.empty()) return EISDIR;
+
+    const std::string remote = join_remote_path(impl_->resolved_root, rel);
+    const long open_mode = static_cast<long>((mode & 0777u) ? (mode & 0777u) : 0644u);
+    impl_->evict_idle_handles_for(remote);
+
+    const int rc_errno = impl_->run_once_or_reconnect([&](SftpSession &sess) -> std::pair<int, bool> {
+        sess.evict_handle(remote);
+        LIBSSH2_SFTP_HANDLE *h = libssh2_sftp_open_ex(
+            sess.sftp,
+            remote.c_str(),
+            static_cast<unsigned int>(remote.size()),
+            LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT | LIBSSH2_FXF_TRUNC,
+            open_mode,
+            LIBSSH2_SFTP_OPENFILE);
+        if (!h) {
+            const int lerr = sess.last_libssh2_error();
+            if (is_transport_libssh2_error(lerr)) return {EIO, true};
+            return {map_sftp_fx_to_errno(sess.last_sftp_error()), false};
+        }
+        libssh2_sftp_close_handle(h);
+        return {0, false};
+    }, /*allow_retry=*/false);
+
+    if (rc_errno != 0) return rc_errno;
+    impl_->invalidate_path_caches(rel);
+
+    auto *handle = new Impl::OpenFile();
+    handle->rel_path = rel;
+    handle->remote_path = remote;
+    handle->size = 0;
+    handle->mtime_ns = 0;
+    handle->writeable = true;
+    *fh_out = handle;
+    return 0;
+}
 
 int SftpFs::read(void *fh, void *buf, size_t size, uint64_t offset, size_t *bytes_read) {
     if (bytes_read) *bytes_read = 0;
@@ -1263,11 +1475,28 @@ int SftpFs::read(void *fh, void *buf, size_t size, uint64_t offset, size_t *byte
     if (!is_open()) return EIO;
     if (size == 0) return 0;
 
-    const auto *file = static_cast<const Impl::OpenFile *>(fh);
-    if (offset >= file->size) return 0;
+    auto *file = static_cast<Impl::OpenFile *>(fh);
+    uint64_t cur_size = 0;
+    int64_t cur_mtime_ns = 0;
+    if (!is_readonly()) {
+        plyfs::PosixStat st{};
+        const int src = impl_->stat_rel(file->rel_path, &st);
+        if (src != 0) return src;
+        cur_size = st.size;
+        cur_mtime_ns = st.mtime_ns;
+        std::lock_guard<std::mutex> flk(file->mu);
+        file->size = cur_size;
+        file->mtime_ns = cur_mtime_ns;
+    } else {
+        std::lock_guard<std::mutex> flk(file->mu);
+        cur_size = file->size;
+        cur_mtime_ns = file->mtime_ns;
+    }
+
+    if (offset >= cur_size) return 0;
 
     const size_t want = static_cast<size_t>(
-        std::min<uint64_t>(static_cast<uint64_t>(size), file->size - offset));
+        std::min<uint64_t>(static_cast<uint64_t>(size), cur_size - offset));
     uint8_t *dst = static_cast<uint8_t *>(buf);
     size_t copied = 0;
 
@@ -1277,7 +1506,8 @@ int SftpFs::read(void *fh, void *buf, size_t size, uint64_t offset, size_t *byte
         const size_t blk_in = static_cast<size_t>(cur_off % static_cast<uint64_t>(impl_->block_size));
 
         std::vector<uint8_t> blk;
-        const int rc = impl_->fetch_block(*file, blk_idx, &blk);
+        const int rc = impl_->fetch_block(
+            file->rel_path, file->remote_path, cur_size, cur_mtime_ns, blk_idx, &blk);
         if (rc != 0) {
             if (bytes_read) *bytes_read = copied;
             return copied > 0 ? 0 : rc;
@@ -1297,7 +1527,82 @@ int SftpFs::read(void *fh, void *buf, size_t size, uint64_t offset, size_t *byte
     return 0;
 }
 
-int SftpFs::write(void *, const void *, size_t, uint64_t, size_t *) { return EROFS; }
+int SftpFs::write(void *fh, const void *buf, size_t size, uint64_t offset, size_t *bytes_written) {
+    if (bytes_written) *bytes_written = 0;
+    if (!fh || (!buf && size > 0)) return EINVAL;
+    if (!is_open()) return EIO;
+    if (is_readonly()) return EROFS;
+
+    auto *file = static_cast<Impl::OpenFile *>(fh);
+    if (!file->writeable) return EBADF;
+    if (size == 0) return 0;
+
+    impl_->evict_idle_handles_for(file->remote_path);
+
+    size_t written_total = 0;
+    const int rc_errno = impl_->run_once_or_reconnect([&](SftpSession &sess) -> std::pair<int, bool> {
+        written_total = 0;
+        sess.evict_handle(file->remote_path);
+        LIBSSH2_SFTP_HANDLE *h = libssh2_sftp_open_ex(
+            sess.sftp,
+            file->remote_path.c_str(),
+            static_cast<unsigned int>(file->remote_path.size()),
+            LIBSSH2_FXF_WRITE,
+            0,
+            LIBSSH2_SFTP_OPENFILE);
+        if (!h) {
+            const int lerr = sess.last_libssh2_error();
+            if (is_transport_libssh2_error(lerr)) return {EIO, true};
+            return {map_sftp_fx_to_errno(sess.last_sftp_error()), false};
+        }
+
+        libssh2_sftp_seek64(h, offset);
+        const char *src = static_cast<const char *>(buf);
+        size_t sent = 0;
+        while (sent < size) {
+            const ssize_t w = libssh2_sftp_write(h, src + sent, size - sent);
+            if (w > 0) {
+                sent += static_cast<size_t>(w);
+                continue;
+            }
+            if (w == LIBSSH2_ERROR_EAGAIN) {
+                continue;
+            }
+            const int werr = sess.last_libssh2_error();
+            const unsigned long fx = sess.last_sftp_error();
+            libssh2_sftp_close_handle(h);
+            written_total = sent;
+            if (is_transport_libssh2_error(werr)) {
+                return {EIO, true};
+            }
+            return {map_sftp_fx_to_errno(fx), false};
+        }
+
+        const int close_rc = libssh2_sftp_close_handle(h);
+        written_total = sent;
+        if (close_rc != 0) {
+            const int cerr = sess.last_libssh2_error();
+            if (is_transport_libssh2_error(cerr)) return {EIO, true};
+            return {map_sftp_fx_to_errno(sess.last_sftp_error()), false};
+        }
+        return {0, false};
+    }, /*allow_retry=*/true);
+
+    if (written_total > 0) {
+        {
+            std::lock_guard<std::mutex> flk(file->mu);
+            file->size = std::max<uint64_t>(file->size, offset + static_cast<uint64_t>(written_total));
+        }
+        impl_->invalidate_write_caches(file->rel_path, offset, written_total);
+    }
+    if (rc_errno != 0) {
+        if (bytes_written) *bytes_written = written_total;
+        return rc_errno;
+    }
+
+    if (bytes_written) *bytes_written = written_total;
+    return 0;
+}
 
 int SftpFs::close(void *fh) {
     if (!fh) return 0;
@@ -1418,10 +1723,330 @@ int SftpFs::readdir(const char *path, std::vector<plyfs::PosixDirEntry> *out) {
     return 0;
 }
 
-int SftpFs::mkdir(const char *, uint32_t) { return EROFS; }
-int SftpFs::unlink(const char *) { return EROFS; }
-int SftpFs::rmdir(const char *) { return EROFS; }
-int SftpFs::rename(const char *, const char *) { return EROFS; }
+int SftpFs::mkdir(const char *path, uint32_t mode) {
+    if (!is_open()) return EIO;
+    if (is_readonly()) return EROFS;
+
+    std::string rel;
+    if (!normalize_rel_path(path, &rel)) return ENOENT;
+    if (rel.empty()) return EEXIST;
+
+    const std::string remote = join_remote_path(impl_->resolved_root, rel);
+    const long dir_mode = static_cast<long>((mode & 0777u) ? (mode & 0777u) : 0755u);
+
+    const int rc_errno = impl_->run_once_or_reconnect([&](SftpSession &sess) -> std::pair<int, bool> {
+        const int rc = libssh2_sftp_mkdir_ex(
+            sess.sftp, remote.c_str(), static_cast<unsigned int>(remote.size()), dir_mode);
+        if (rc == 0) return {0, false};
+        const int lerr = sess.last_libssh2_error();
+        if (is_transport_libssh2_error(lerr)) return {EIO, true};
+        return {map_sftp_fx_to_errno(sess.last_sftp_error()), false};
+    }, /*allow_retry=*/false);
+
+    if (rc_errno == 0) {
+        impl_->invalidate_path_caches(rel);
+    }
+    return rc_errno;
+}
+
+int SftpFs::unlink(const char *path) {
+    if (!is_open()) return EIO;
+    if (is_readonly()) return EROFS;
+
+    std::string rel;
+    if (!normalize_rel_path(path, &rel)) return ENOENT;
+    if (rel.empty()) return EISDIR;
+
+    const std::string remote = join_remote_path(impl_->resolved_root, rel);
+    impl_->evict_idle_handles_for(remote);
+
+    const int rc_errno = impl_->run_once_or_reconnect([&](SftpSession &sess) -> std::pair<int, bool> {
+        sess.evict_handle(remote);
+        const int rc = libssh2_sftp_unlink_ex(
+            sess.sftp, remote.c_str(), static_cast<unsigned int>(remote.size()));
+        if (rc == 0) return {0, false};
+        const int lerr = sess.last_libssh2_error();
+        if (is_transport_libssh2_error(lerr)) return {EIO, true};
+        return {map_sftp_fx_to_errno(sess.last_sftp_error()), false};
+    }, /*allow_retry=*/false);
+
+    if (rc_errno == 0) {
+        impl_->invalidate_path_caches(rel);
+    }
+    return rc_errno;
+}
+
+int SftpFs::rmdir(const char *path) {
+    if (!is_open()) return EIO;
+    if (is_readonly()) return EROFS;
+
+    std::string rel;
+    if (!normalize_rel_path(path, &rel)) return ENOENT;
+    if (rel.empty()) return EBUSY;
+
+    const std::string remote = join_remote_path(impl_->resolved_root, rel);
+
+    const int rc_errno = impl_->run_once_or_reconnect([&](SftpSession &sess) -> std::pair<int, bool> {
+        const int rc = libssh2_sftp_rmdir_ex(
+            sess.sftp, remote.c_str(), static_cast<unsigned int>(remote.size()));
+        if (rc == 0) return {0, false};
+        const int lerr = sess.last_libssh2_error();
+        if (is_transport_libssh2_error(lerr)) return {EIO, true};
+        const unsigned long fx = sess.last_sftp_error();
+        if (fx == LIBSSH2_FX_FAILURE) {
+            LIBSSH2_SFTP_ATTRIBUTES attrs{};
+            if (libssh2_sftp_stat_ex(
+                    sess.sftp, remote.c_str(), static_cast<unsigned int>(remote.size()),
+                    LIBSSH2_SFTP_LSTAT, &attrs) == 0 &&
+                (attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) != 0) {
+                return {LIBSSH2_SFTP_S_ISDIR(attrs.permissions) ? ENOTEMPTY : ENOTDIR, false};
+            }
+        }
+        return {map_sftp_fx_to_errno(fx), false};
+    }, /*allow_retry=*/false);
+
+    if (rc_errno == 0) {
+        impl_->invalidate_path_caches(rel);
+    }
+    return rc_errno;
+}
+
+int SftpFs::rename(const char *from, const char *to) {
+    if (!is_open()) return EIO;
+    if (is_readonly()) return EROFS;
+
+    std::string rel_from;
+    std::string rel_to;
+    if (!normalize_rel_path(from, &rel_from) || !normalize_rel_path(to, &rel_to)) {
+        return ENOENT;
+    }
+    if (rel_from.empty() || rel_to.empty()) return EINVAL;
+    if (rel_from == rel_to) {
+        plyfs::PosixStat st{};
+        return impl_->stat_rel(rel_from, &st);
+    }
+
+    const std::string remote_from = join_remote_path(impl_->resolved_root, rel_from);
+    const std::string remote_to = join_remote_path(impl_->resolved_root, rel_to);
+    impl_->evict_idle_handles_for(remote_from);
+    impl_->evict_idle_handles_for(remote_to);
+
+    const int rc_errno = impl_->run_once_or_reconnect([&](SftpSession &sess) -> std::pair<int, bool> {
+        sess.evict_handle(remote_from);
+        sess.evict_handle(remote_to);
+        constexpr long kRenameFlags =
+            LIBSSH2_SFTP_RENAME_OVERWRITE | LIBSSH2_SFTP_RENAME_ATOMIC | LIBSSH2_SFTP_RENAME_NATIVE;
+        int rc = libssh2_sftp_rename_ex(
+            sess.sftp,
+            remote_from.c_str(), static_cast<unsigned int>(remote_from.size()),
+            remote_to.c_str(), static_cast<unsigned int>(remote_to.size()),
+            kRenameFlags);
+        if (rc == 0) return {0, false};
+
+        int lerr = sess.last_libssh2_error();
+        if (is_transport_libssh2_error(lerr)) return {EIO, true};
+        unsigned long fx = sess.last_sftp_error();
+
+        if (fx == LIBSSH2_FX_FAILURE || fx == LIBSSH2_FX_FILE_ALREADY_EXISTS) {
+            LIBSSH2_SFTP_ATTRIBUTES dst_attrs{};
+            const int dst_rc = libssh2_sftp_stat_ex(
+                sess.sftp, remote_to.c_str(), static_cast<unsigned int>(remote_to.size()),
+                LIBSSH2_SFTP_LSTAT, &dst_attrs);
+            if (dst_rc == 0 &&
+                ((dst_attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) == 0 ||
+                 !LIBSSH2_SFTP_S_ISDIR(dst_attrs.permissions))) {
+                LIBSSH2_SFTP_ATTRIBUTES src_attrs{};
+                const int src_rc = libssh2_sftp_stat_ex(
+                    sess.sftp, remote_from.c_str(), static_cast<unsigned int>(remote_from.size()),
+                    LIBSSH2_SFTP_LSTAT, &src_attrs);
+                if (src_rc == 0 &&
+                    ((src_attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) == 0 ||
+                     !LIBSSH2_SFTP_S_ISDIR(src_attrs.permissions))) {
+                    if (libssh2_sftp_unlink_ex(
+                            sess.sftp, remote_to.c_str(),
+                            static_cast<unsigned int>(remote_to.size())) == 0) {
+                        rc = libssh2_sftp_rename_ex(
+                            sess.sftp,
+                            remote_from.c_str(), static_cast<unsigned int>(remote_from.size()),
+                            remote_to.c_str(), static_cast<unsigned int>(remote_to.size()),
+                            kRenameFlags);
+                        if (rc == 0) return {0, false};
+                        lerr = sess.last_libssh2_error();
+                        if (is_transport_libssh2_error(lerr)) return {EIO, true};
+                        fx = sess.last_sftp_error();
+                    } else {
+                        lerr = sess.last_libssh2_error();
+                        if (is_transport_libssh2_error(lerr)) return {EIO, true};
+                        fx = sess.last_sftp_error();
+                    }
+                }
+            }
+        }
+        return {map_sftp_fx_to_errno(fx), false};
+    }, /*allow_retry=*/false);
+
+    if (rc_errno == 0) {
+        impl_->invalidate_path_caches(rel_from, /*is_tree=*/true);
+        impl_->invalidate_path_caches(rel_to, /*is_tree=*/true);
+    }
+    return rc_errno;
+}
+
+int SftpFs::truncate(const char *path, uint64_t size) {
+    if (!is_open()) return EIO;
+    if (is_readonly()) return EROFS;
+
+    std::string rel;
+    if (!normalize_rel_path(path, &rel)) return ENOENT;
+    if (rel.empty()) return EISDIR;
+
+    const std::string remote = join_remote_path(impl_->resolved_root, rel);
+    impl_->evict_idle_handles_for(remote);
+
+    const int rc_errno = impl_->run_once_or_reconnect([&](SftpSession &sess) -> std::pair<int, bool> {
+        sess.evict_handle(remote);
+        LIBSSH2_SFTP_ATTRIBUTES attrs{};
+        attrs.flags = LIBSSH2_SFTP_ATTR_SIZE;
+        attrs.filesize = size;
+        const int rc = libssh2_sftp_stat_ex(
+            sess.sftp, remote.c_str(), static_cast<unsigned int>(remote.size()),
+            LIBSSH2_SFTP_SETSTAT, &attrs);
+        if (rc == 0) return {0, false};
+        const int lerr = sess.last_libssh2_error();
+        if (is_transport_libssh2_error(lerr)) return {EIO, true};
+        return {map_sftp_fx_to_errno(sess.last_sftp_error()), false};
+    }, /*allow_retry=*/true);
+
+    if (rc_errno == 0) {
+        impl_->invalidate_path_caches(rel);
+    }
+    return rc_errno;
+}
+
+int SftpFs::ftruncate(void *fh, uint64_t size) {
+    if (!fh) return EINVAL;
+    if (!is_open()) return EIO;
+    if (is_readonly()) return EROFS;
+
+    auto *file = static_cast<Impl::OpenFile *>(fh);
+    if (!file->writeable) return EBADF;
+
+    impl_->evict_idle_handles_for(file->remote_path);
+
+    const int rc_errno = impl_->run_once_or_reconnect([&](SftpSession &sess) -> std::pair<int, bool> {
+        sess.evict_handle(file->remote_path);
+        LIBSSH2_SFTP_ATTRIBUTES attrs{};
+        attrs.flags = LIBSSH2_SFTP_ATTR_SIZE;
+        attrs.filesize = size;
+        const int rc = libssh2_sftp_stat_ex(
+            sess.sftp,
+            file->remote_path.c_str(),
+            static_cast<unsigned int>(file->remote_path.size()),
+            LIBSSH2_SFTP_SETSTAT,
+            &attrs);
+        if (rc == 0) return {0, false};
+        const int lerr = sess.last_libssh2_error();
+        if (is_transport_libssh2_error(lerr)) return {EIO, true};
+        return {map_sftp_fx_to_errno(sess.last_sftp_error()), false};
+    }, /*allow_retry=*/true);
+
+    if (rc_errno == 0) {
+        {
+            std::lock_guard<std::mutex> flk(file->mu);
+            file->size = size;
+        }
+        impl_->invalidate_path_caches(file->rel_path);
+    }
+    return rc_errno;
+}
+
+int SftpFs::flush(void *fh) {
+    (void)fh;
+    return 0;
+}
+
+int SftpFs::fsync(void *fh, bool datasync) {
+    (void)fh;
+    (void)datasync;
+    return 0;
+}
+
+int SftpFs::chmod(const char *path, uint32_t mode) {
+    if (!is_open()) return EIO;
+    if (is_readonly()) return EROFS;
+
+    std::string rel;
+    if (!normalize_rel_path(path, &rel)) return ENOENT;
+
+    const std::string remote = join_remote_path(impl_->resolved_root, rel);
+    const int rc_errno = impl_->run_once_or_reconnect([&](SftpSession &sess) -> std::pair<int, bool> {
+        LIBSSH2_SFTP_ATTRIBUTES attrs{};
+        attrs.flags = LIBSSH2_SFTP_ATTR_PERMISSIONS;
+        attrs.permissions = static_cast<unsigned long>(mode & 07777u);
+        const int rc = libssh2_sftp_stat_ex(
+            sess.sftp, remote.c_str(), static_cast<unsigned int>(remote.size()),
+            LIBSSH2_SFTP_SETSTAT, &attrs);
+        if (rc == 0) return {0, false};
+        const int lerr = sess.last_libssh2_error();
+        if (is_transport_libssh2_error(lerr)) return {EIO, true};
+        return {map_sftp_fx_to_errno(sess.last_sftp_error()), false};
+    }, /*allow_retry=*/true);
+
+    if (rc_errno == 0) {
+        impl_->invalidate_meta_caches(rel);
+    }
+    return rc_errno;
+}
+
+int SftpFs::utimens(const char *path, int64_t atime_ns, int64_t mtime_ns) {
+    if (!is_open()) return EIO;
+    if (is_readonly()) return EROFS;
+
+    std::string rel;
+    if (!normalize_rel_path(path, &rel)) return ENOENT;
+
+    plyfs::PosixStat existing{};
+    if (atime_ns == plyfs::kPosixUtimeOmit || mtime_ns == plyfs::kPosixUtimeOmit) {
+        const int src = impl_->stat_rel(rel, &existing);
+        if (src != 0) return src;
+        if (atime_ns == plyfs::kPosixUtimeOmit && mtime_ns == plyfs::kPosixUtimeOmit) {
+            return 0;
+        }
+    }
+
+    auto resolve_sec = [](int64_t ns, int64_t fallback_ns) -> unsigned long {
+        const int64_t chosen = (ns == plyfs::kPosixUtimeOmit) ? fallback_ns : ns;
+        if (chosen == plyfs::kPosixUtimeNow) {
+            const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            return now_s > 0 ? static_cast<unsigned long>(now_s) : 0UL;
+        }
+        return chosen > 0 ? static_cast<unsigned long>(chosen / 1000000000LL) : 0UL;
+    };
+
+    const unsigned long target_atime = resolve_sec(atime_ns, existing.atime_ns);
+    const unsigned long target_mtime = resolve_sec(mtime_ns, existing.mtime_ns);
+    const std::string remote = join_remote_path(impl_->resolved_root, rel);
+
+    const int rc_errno = impl_->run_once_or_reconnect([&](SftpSession &sess) -> std::pair<int, bool> {
+        LIBSSH2_SFTP_ATTRIBUTES attrs{};
+        attrs.flags = LIBSSH2_SFTP_ATTR_ACMODTIME;
+        attrs.atime = target_atime;
+        attrs.mtime = target_mtime;
+        const int rc = libssh2_sftp_stat_ex(
+            sess.sftp, remote.c_str(), static_cast<unsigned int>(remote.size()),
+            LIBSSH2_SFTP_SETSTAT, &attrs);
+        if (rc == 0) return {0, false};
+        const int lerr = sess.last_libssh2_error();
+        if (is_transport_libssh2_error(lerr)) return {EIO, true};
+        return {map_sftp_fx_to_errno(sess.last_sftp_error()), false};
+    }, /*allow_retry=*/true);
+
+    if (rc_errno == 0) {
+        impl_->invalidate_meta_caches(rel);
+    }
+    return rc_errno;
+}
 
 int SftpFs::readlink(const char *path, std::string *target_out) {
     if (!target_out) return EINVAL;
@@ -1443,6 +2068,10 @@ int SftpFs::readlink(const char *path, std::string *target_out) {
         if (is_transport_libssh2_error(lerr)) return {EIO, true};
         return {map_sftp_fx_to_errno(sess.last_sftp_error()), false};
     });
+}
+
+bool SftpFs::is_readonly() const {
+    return impl_ ? impl_->spec.read_only : true;
 }
 
 std::string SftpFs::root_utf8() const {

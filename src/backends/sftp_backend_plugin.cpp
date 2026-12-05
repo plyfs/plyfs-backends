@@ -70,13 +70,20 @@ extern "C" __declspec(dllexport) void vfsbridge_plugin_init() {
     BackendDescriptor desc;
     desc.name = "sftp";
     desc.plugin_dll = L"sftp-backend.dll";
-    desc.capabilities = BACKEND_CAP_READONLY | BACKEND_CAP_REMOTE_SFTP;
+    desc.capabilities = BACKEND_CAP_READONLY | BACKEND_CAP_WRITABLE | BACKEND_CAP_REMOTE_SFTP;
     desc.creator = create_sftp_backend;
     desc.probe_path = probe_sftp_uri;
     desc.extensions = {};
     desc.probe_tier = ProbeTier::Transport;
     desc.probe_priority = 220;
     desc.options = {
+        {"rw", BackendOptionType::Boolean, false, false, "false", {}, 0, 0, false,
+         "Enable read-write SFTP mount (default false = read-only)"},
+        {"ro", BackendOptionType::Boolean, false, false, "true", {}, 0, 0, false,
+         "Force read-only SFTP mount (default true)"},
+        {"mode", BackendOptionType::Enum, false, false, "ro",
+         {"ro", "readonly", "rw", "readwrite"}, 0, 0, false,
+         "Access mode (ro|readonly|rw|readwrite; default ro)"},
         {"key", BackendOptionType::String, false, false, "", {}, 0, 0, false,
          "Path to SSH private key (OpenSSH IdentityFile)"},
         {"passphrase", BackendOptionType::Secret, false, true, "", {}, 0, 0, false,

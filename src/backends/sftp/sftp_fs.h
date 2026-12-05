@@ -54,7 +54,7 @@ public:
     /// Force-close all currently idle sessions (useful for reconnect testing).
     void drop_idle_sessions();
 
-    // PosixFsOps implementation (read-only)
+    // PosixFsOps implementation (read-only by default, optional read-write via #opt=rw=1)
     int stat(const char *path, plyfs::PosixStat *out) override;
     int open(const char *path, bool writeable, void **fh_out) override;
     int create(const char *path, uint32_t mode, void **fh_out) override;
@@ -66,9 +66,15 @@ public:
     int unlink(const char *path) override;
     int rmdir(const char *path) override;
     int rename(const char *from, const char *to) override;
+    int truncate(const char *path, uint64_t size) override;
+    int ftruncate(void *fh, uint64_t size) override;
+    int flush(void *fh) override;
+    int fsync(void *fh, bool datasync) override;
+    int chmod(const char *path, uint32_t mode) override;
+    int utimens(const char *path, int64_t atime_ns, int64_t mtime_ns) override;
     int readlink(const char *path, std::string *target_out) override;
 
-    bool is_readonly() const override { return true; }
+    bool is_readonly() const override;
     std::string root_utf8() const override;
     void configure_cache(const BackendCacheHints &hints) override;
     void trim_idle_caches(uint64_t idle_sec) override;

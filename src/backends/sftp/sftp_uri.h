@@ -34,6 +34,7 @@ struct SftpUriSpec {
 
     bool use_agent = true;
     bool follow_symlinks = true;
+    bool read_only = true;       // Read-only by default; enabled via #opt=rw=1 or #opt=mode=rw
     uint32_t pool_size = 4;       // 1..8
     uint32_t meta_ttl_sec = 10;   // 0..3600
     uint32_t block_kb = 64;       // 4..1024
