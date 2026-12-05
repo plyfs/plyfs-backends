@@ -181,7 +181,8 @@ public:
 private:
     ObjectFetchPolicy fetch_policy_ = ObjectFetchPolicy::AllowFetch; // open 时固定，不在读取期间切换。
     std::vector<ProcessEnvironmentEdit> git_environment_; // open时固定的子进程策略，不改父环境。
-    std::wstring repo_dir_;      // 仓库根（含 HEAD/objects）
+    std::wstring repo_dir_;      // 仓库/worktree gitdir（含 HEAD）
+    std::wstring common_dir_;    // 公共 gitdir（含 objects/packed-refs；普通仓库 == repo_dir_，worktree 解析 commondir）
     std::string primary_repo_key_;
     std::unique_ptr<FgocClient> l2_cache_;
     bool loaded_ = false;

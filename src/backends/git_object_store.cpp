@@ -251,32 +251,58 @@ std::unique_ptr<GitObjectStore> GitObjectStore::open(const std::wstring &path,
     auto store = std::make_unique<GitObjectStore>();
     store->fetch_policy_ = policy;
     store->git_environment_ = environment;
-    // 仓库根判定：目录本身含 HEAD + objects/，或工作树根（.git 子目录）
+    // 仓库根判定：目录本身含 HEAD + (objects/ 或 commondir)，或工作树根（.git 子目录）
     std::wstring root = path;
     while (!root.empty() && (root.back() == L'\\' || root.back() == L'/'))
         root.pop_back();
-    auto has_repo = [](const std::wstring &dir) -> bool {
+    auto resolve_common_dir = [](const std::wstring &dir, std::wstring *common_out) -> bool {
         if (GetFileAttributesW((dir + L"\\HEAD").c_str()) == INVALID_FILE_ATTRIBUTES)
             return false;
-        DWORD a = GetFileAttributesW((dir + L"\\objects").c_str());
-        return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        DWORD oa = GetFileAttributesW((dir + L"\\objects").c_str());
+        if (oa != INVALID_FILE_ATTRIBUTES && (oa & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            if (common_out) *common_out = dir;
+            return true;
+        }
+        // Linked git worktree gitdir: HEAD + commondir
+        std::string raw_common;
+        if (read_text_file(dir + L"\\commondir", &raw_common) != 0 || raw_common.empty())
+            return false;
+        std::wstring cw = utf8_to_wide(raw_common);
+        for (wchar_t &c : cw) if (c == L'/') c = L'\\';
+        std::wstring combined = (cw.size() >= 2 && cw[1] == L':') || (!cw.empty() && cw[0] == L'\\')
+                                    ? cw
+                                    : (dir + L"\\" + cw);
+        DWORD need = GetFullPathNameW(combined.c_str(), 0, nullptr, nullptr);
+        if (!need) return false;
+        std::wstring norm(need, L'\0');
+        DWORD got = GetFullPathNameW(combined.c_str(), need, &norm[0], nullptr);
+        if (!got || got >= need) return false;
+        norm.resize(got);
+        while (norm.size() > 3 && norm.back() == L'\\') norm.pop_back();
+        DWORD coa = GetFileAttributesW((norm + L"\\objects").c_str());
+        if (coa == INVALID_FILE_ATTRIBUTES || (coa & FILE_ATTRIBUTE_DIRECTORY) == 0)
+            return false;
+        if (common_out) *common_out = std::move(norm);
+        return true;
     };
-    if (!has_repo(root)) {
+    std::wstring common_dir;
+    if (!resolve_common_dir(root, &common_dir)) {
         if (GetFileAttributesW((root + L"\\.git").c_str()) != INVALID_FILE_ATTRIBUTES)
             root += L"\\.git";
+        if (!resolve_common_dir(root, &common_dir))
+            return nullptr;
     }
-    if (!has_repo(root))
-        return nullptr;
     store->repo_dir_ = root;
-    store->primary_repo_key_ = fgoc_compute_repo_key(root + L"\\objects");
+    store->common_dir_ = common_dir;
+    store->primary_repo_key_ = fgoc_compute_repo_key(common_dir + L"\\objects");
     // zlib 可用性（zlib1.dll 动态加载；不可用 → 对象库不可用）
     store->loaded_ = ZlibApi::get().loaded;
     // pack 访问（M3-1：open 只枚举 idx 文件名，内容首次查找时懒加载）
-    store->packs_ = PackStore::open(root + L"\\objects");
+    store->packs_ = PackStore::open(common_dir + L"\\objects");
     // FG-N5.2：递归加载 objects/info/alternates（支持多级共享对象库）
-    store->load_alternates(root + L"\\objects");
+    store->load_alternates(common_dir + L"\\objects");
     // partial clone（M4-1：promisor remote → 缺失 blob 按需获取开关）
-    store->promisor_ = config_promisor(root);
+    store->promisor_ = config_promisor(common_dir);
     // AS-1a：环境变量 FASTGIT_TREE_CACHE_MB（0 = 禁用；默认 64 MB）
     {
         wchar_t buf[32]{};
@@ -417,7 +443,7 @@ int GitObjectStore::read_loose_from_dir(const std::wstring &objects_dir,
 
 int GitObjectStore::read_loose_file(const std::string &hex_sha,
                                     std::vector<uint8_t> *comp) {
-    return read_loose_from_dir(repo_dir_ + L"\\objects", hex_sha, comp);
+    return read_loose_from_dir(common_dir_ + L"\\objects", hex_sha, comp);
 }
 
 int GitObjectStore::read_object(const std::string &hex_sha, GitObjectType *type,
@@ -893,7 +919,7 @@ int GitObjectStore::resolve_head(std::string *commit_hex) {
     };
 
     const std::wstring head_path = repo_dir_ + L"\\HEAD";
-    const std::wstring packed_path = repo_dir_ + L"\\packed-refs";
+    const std::wstring packed_path = common_dir_ + L"\\packed-refs";
     const FileStamp cur_head_stamp = stamp_of(head_path);
     {
         std::lock_guard<std::mutex> lk(head_cache_mutex_);
@@ -929,6 +955,9 @@ int GitObjectStore::resolve_head(std::string *commit_hex) {
         std::replace(ref.begin(), ref.end(), '\\', '/');
         std::wstring ref_path = repo_dir_ + L"\\" + utf8_to_wide(ref);
         std::string val;
+        if (read_text_file(ref_path, &val) != 0 && common_dir_ != repo_dir_) {
+            ref_path = common_dir_ + L"\\" + utf8_to_wide(ref);
+        }
         if (read_text_file(ref_path, &val) == 0) {
             if (is_hex_sha(val)) {
                 const std::string resolved = lower_hex(val);
