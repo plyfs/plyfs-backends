@@ -842,8 +842,13 @@ struct ArchiveBasicBackend::Impl {
     StreamCodec tar_comp_codec = StreamCodec::None;
     BoundedStreamReader tar_cursor;
 
-    BoundedStreamReader zip_cursor;
-    size_t zip_cursor_node_idx = SIZE_MAX;
+    static constexpr size_t kMaxStreamCursorPool = 4;
+    struct StreamCursorSlot {
+        size_t node_idx = SIZE_MAX;
+        std::unique_ptr<BoundedStreamReader> reader;
+    };
+    std::list<StreamCursorSlot> zip_cursors;
+    std::list<StreamCursorSlot> tar_cursors;
 
     std::vector<EntryNode> nodes; // nodes[0] 为根 "/"
 
@@ -897,9 +902,36 @@ struct ArchiveBasicBackend::Impl {
     PFN_archive_entry_filetype fp_filetype = nullptr;
     PFN_archive_entry_mtime fp_mtime = nullptr;
 
+    struct LaCursorSlot {
+        size_t node_idx = SIZE_MAX;
+        archive_opaque *a = nullptr;
+        uint64_t pos = 0;
+    };
+    std::list<LaCursorSlot> la_cursors;
+
+    void close_la_cursor(LaCursorSlot &slot) {
+        if (slot.a) {
+            if (fp_close) fp_close(slot.a);
+            if (fp_free) fp_free(slot.a);
+            slot.a = nullptr;
+        }
+        slot.pos = 0;
+    }
+
     ~Impl() {
+        for (auto &slot : la_cursors) {
+            close_la_cursor(slot);
+        }
+        la_cursors.clear();
+        for (auto &slot : tar_cursors) {
+            if (slot.reader) slot.reader->cleanup();
+        }
+        tar_cursors.clear();
+        for (auto &slot : zip_cursors) {
+            if (slot.reader) slot.reader->cleanup();
+        }
+        zip_cursors.clear();
         tar_cursor.cleanup();
-        zip_cursor.cleanup();
         mem_tar.clear();
         open_handles.clear();
         deflate_map.clear();
@@ -1377,28 +1409,45 @@ struct ArchiveBasicBackend::Impl {
         else zcodec = StreamCodec::Zstd;
 
         std::lock_guard<std::mutex> lk(mu);
-        const bool same_entry =
-            (zip_cursor_node_idx == node_idx && zip_cursor.initialized() &&
-             zip_cursor.codec == zcodec && !zip_cursor.failed);
-        const bool backward_seek = (same_entry && offset < zip_cursor.out_pos);
-        if (!same_entry || backward_seek) {
+        auto it = zip_cursors.end();
+        for (auto cur = zip_cursors.begin(); cur != zip_cursors.end(); ++cur) {
+            if (cur->node_idx == node_idx) {
+                it = cur;
+                break;
+            }
+        }
+        if (it == zip_cursors.end()) {
+            if (zip_cursors.size() >= kMaxStreamCursorPool) {
+                if (zip_cursors.back().reader) zip_cursors.back().reader->cleanup();
+                zip_cursors.pop_back();
+            }
+            zip_cursors.push_front(StreamCursorSlot{node_idx, std::make_unique<BoundedStreamReader>()});
+            it = zip_cursors.begin();
+        } else {
+            zip_cursors.splice(zip_cursors.begin(), zip_cursors, it);
+        }
+        BoundedStreamReader &cur_reader = *it->reader;
+
+        const bool ready = (cur_reader.initialized() && cur_reader.codec == zcodec && !cur_reader.failed);
+        const bool backward_seek = (ready && offset < cur_reader.out_pos);
+        if (!ready || backward_seek) {
             if (backward_seek || offset >= 16ULL * 1024ULL * 1024ULL) {
                 emit_advisory_once(make_conversion_advice(
                     "Large compressed ZIP entry (> 8 MiB) uses O(1)-memory streaming decompression; random/backward seeks replay from entry start (no temp disk used)."));
             }
-            if (!zip_cursor.init(file, file_size, data_offset, comp_sz, zcodec)) {
-                zip_cursor_node_idx = SIZE_MAX;
+            if (!cur_reader.init(file, file_size, data_offset, comp_sz, zcodec)) {
+                cur_reader.cleanup();
+                zip_cursors.erase(it);
                 return EIO;
             }
-            zip_cursor_node_idx = node_idx;
         }
 
-        if (offset > zip_cursor.out_pos) {
-            if (offset - zip_cursor.out_pos >= 16ULL * 1024ULL * 1024ULL) {
+        if (offset > cur_reader.out_pos) {
+            if (offset - cur_reader.out_pos >= 16ULL * 1024ULL * 1024ULL) {
                 emit_advisory_once(make_conversion_advice(
                     "Large compressed ZIP entry (> 8 MiB) is decompressing sequentially to requested offset using bounded memory."));
             }
-            if (!zip_cursor.skip_exact(offset - zip_cursor.out_pos)) {
+            if (!cur_reader.skip_exact(offset - cur_reader.out_pos)) {
                 return EIO;
             }
         }
@@ -1406,12 +1455,12 @@ struct ArchiveBasicBackend::Impl {
         size_t copied = 0;
         uint8_t *dst = static_cast<uint8_t *>(buf);
         while (copied < want) {
-            const size_t n = zip_cursor.read_some(dst + copied, want - copied);
+            const size_t n = cur_reader.read_some(dst + copied, want - copied);
             if (n == 0) break;
             copied += n;
         }
 
-        if (zip_cursor.failed || (copied == 0 && want > 0)) return EIO;
+        if (cur_reader.failed || (copied == 0 && want > 0)) return EIO;
         *bytes_read = copied;
         return 0;
     }
@@ -1807,23 +1856,27 @@ struct ArchiveBasicBackend::Impl {
         return parse_tar_source(true, codec, label);
     }
 
-    bool seek_tar_cursor_locked(uint64_t target, bool advise_backward) {
-        if (!tar_cursor.initialized() || tar_cursor.codec != tar_comp_codec || tar_cursor.failed) {
-            if (!tar_cursor.init(file, file_size, 0, file_size, tar_comp_codec))
+    bool seek_reader_locked(BoundedStreamReader &reader, uint64_t target, bool advise_backward) {
+        if (!reader.initialized() || reader.codec != tar_comp_codec || reader.failed) {
+            if (!reader.init(file, file_size, 0, file_size, tar_comp_codec))
                 return false;
         }
-        if (target < tar_cursor.out_pos) {
+        if (target < reader.out_pos) {
             if (advise_backward) {
                 emit_advisory_once(make_conversion_advice(
                     "Backward seek inside large solid compressed TAR replays from stream start using bounded memory."));
             }
-            if (!tar_cursor.reset()) return false;
+            if (!reader.reset()) return false;
         }
-        if (target > tar_cursor.out_pos) {
-            if (!tar_cursor.skip_exact(target - tar_cursor.out_pos))
+        if (target > reader.out_pos) {
+            if (!reader.skip_exact(target - reader.out_pos))
                 return false;
         }
         return true;
+    }
+
+    bool seek_tar_cursor_locked(uint64_t target, bool advise_backward) {
+        return seek_reader_locked(tar_cursor, target, advise_backward);
     }
 
     int read_tar_node(size_t node_idx, void *buf, size_t size, uint64_t offset, size_t *bytes_read) {
@@ -1890,17 +1943,35 @@ struct ArchiveBasicBackend::Impl {
         }
 
         const uint64_t target = data_offset + offset;
-        if (!seek_tar_cursor_locked(target, true))
+        auto it = tar_cursors.end();
+        for (auto cur = tar_cursors.begin(); cur != tar_cursors.end(); ++cur) {
+            if (cur->node_idx == node_idx) {
+                it = cur;
+                break;
+            }
+        }
+        if (it == tar_cursors.end()) {
+            if (tar_cursors.size() >= kMaxStreamCursorPool) {
+                if (tar_cursors.back().reader) tar_cursors.back().reader->cleanup();
+                tar_cursors.pop_back();
+            }
+            tar_cursors.push_front(StreamCursorSlot{node_idx, std::make_unique<BoundedStreamReader>()});
+            it = tar_cursors.begin();
+        } else {
+            tar_cursors.splice(tar_cursors.begin(), tar_cursors, it);
+        }
+        BoundedStreamReader &cur_reader = *it->reader;
+        if (!seek_reader_locked(cur_reader, target, true))
             return EIO;
 
         size_t copied = 0;
         uint8_t *dst = static_cast<uint8_t *>(buf);
         while (copied < want) {
-            const size_t n = tar_cursor.read_some(dst + copied, want - copied);
+            const size_t n = cur_reader.read_some(dst + copied, want - copied);
             if (n == 0) break;
             copied += n;
         }
-        if (tar_cursor.failed || (copied == 0 && want > 0))
+        if (cur_reader.failed || (copied == 0 && want > 0))
             return EIO;
         *bytes_read = copied;
         return 0;
@@ -2028,47 +2099,81 @@ struct ArchiveBasicBackend::Impl {
             return 0;
         }
 
-        archive_opaque *a = fp_new();
-        if (!a) return EIO;
-        fp_filter_all(a);
-        fp_format_all(a);
-        if (fp_open_w(a, archive_path.c_str(), 10240) != 0) {
-            fp_free(a);
-            return EIO;
-        }
-
-        archive_entry_opaque *entry = nullptr;
-        bool found = false;
-        while (fp_next_hdr(a, &entry) == 0) {
-            if (!entry) continue;
-            const wchar_t *wname = fp_pathname_w(entry);
-            if (!wname) continue;
-            std::vector<std::wstring> segs;
-            bool ts = false;
-            bool ir = false;
-            if (sanitize_archive_entry_path(wname, &segs, &ts, &ir) && !ir &&
-                to_lower_ascii_and_unicode(join_segments_rel(segs)) ==
-                    to_lower_ascii_and_unicode(node.libarchive_match_rel)) {
-                found = true;
+        // 多条目 libarchive 游标池（LRU 最多 4 槽）：顺序续读直接复用流位置，避免每次重开重扫
+        auto it = la_cursors.end();
+        for (auto cur = la_cursors.begin(); cur != la_cursors.end(); ++cur) {
+            if (cur->node_idx == node_idx) {
+                it = cur;
                 break;
             }
         }
-
-        if (!found) {
-            fp_close(a);
-            fp_free(a);
-            return ENOENT;
+        if (it != la_cursors.end()) {
+            if (!it->a || offset < it->pos) {
+                close_la_cursor(*it);
+                la_cursors.erase(it);
+                it = la_cursors.end();
+            } else {
+                la_cursors.splice(la_cursors.begin(), la_cursors, it);
+            }
         }
 
-        if (offset > 0) {
+        if (it == la_cursors.end()) {
+            archive_opaque *a = fp_new();
+            if (!a) return EIO;
+            fp_filter_all(a);
+            fp_format_all(a);
+            if (fp_open_w(a, archive_path.c_str(), 10240) != 0) {
+                fp_free(a);
+                return EIO;
+            }
+
+            archive_entry_opaque *entry = nullptr;
+            bool found = false;
+            const std::wstring target_rel = to_lower_ascii_and_unicode(node.libarchive_match_rel);
+            while (fp_next_hdr(a, &entry) == 0) {
+                if (!entry) continue;
+                const wchar_t *wname = fp_pathname_w(entry);
+                if (!wname) continue;
+                std::vector<std::wstring> segs;
+                bool ts = false;
+                bool ir = false;
+                if (sanitize_archive_entry_path(wname, &segs, &ts, &ir) && !ir &&
+                    to_lower_ascii_and_unicode(join_segments_rel(segs)) == target_rel) {
+                    found = true;
+                    break;
+                }
+            }
+
+            if (!found) {
+                fp_close(a);
+                fp_free(a);
+                return ENOENT;
+            }
+
+            if (la_cursors.size() >= kMaxStreamCursorPool) {
+                close_la_cursor(la_cursors.back());
+                la_cursors.pop_back();
+            }
+            la_cursors.push_front(LaCursorSlot{node_idx, a, 0});
+            it = la_cursors.begin();
+        }
+
+        archive_opaque *a = it->a;
+        if (offset > it->pos) {
             std::vector<char> skip(65536);
-            uint64_t rem = offset;
+            uint64_t rem = offset - it->pos;
             while (rem > 0) {
                 const size_t chunk = static_cast<size_t>(
                     std::min<uint64_t>(rem, skip.size()));
                 const int r = fp_read_data(a, skip.data(), chunk);
-                if (r <= 0) break;
+                if (r < 0) {
+                    close_la_cursor(*it);
+                    la_cursors.erase(it);
+                    return EIO;
+                }
+                if (r == 0) break;
                 rem -= static_cast<uint64_t>(r);
+                it->pos += static_cast<uint64_t>(r);
             }
         }
 
@@ -2079,16 +2184,19 @@ struct ArchiveBasicBackend::Impl {
         while (total < want) {
             const int r = fp_read_data(a, dst + total, want - total);
             if (r < 0) {
-                fp_close(a);
-                fp_free(a);
+                close_la_cursor(*it);
+                la_cursors.erase(it);
                 return EIO;
             }
             if (r == 0) break;
             total += static_cast<size_t>(r);
+            it->pos += static_cast<uint64_t>(r);
         }
 
-        fp_close(a);
-        fp_free(a);
+        if (it->pos >= node.size) {
+            close_la_cursor(*it);
+            la_cursors.erase(it);
+        }
         *bytes_read = total;
         return 0;
     }

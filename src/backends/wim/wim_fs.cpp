@@ -1816,7 +1816,6 @@ int WimFs::read(void *fh, void *buf, size_t size, uint64_t offset, size_t *bytes
     if (!fh)
         return EBADF;
     auto *h = static_cast<WimOpenHandle *>(fh);
-    std::lock_guard<std::mutex> lk(mu_);
     if (!loaded_)
         return EIO;
     if (offset >= h->file_size || size == 0 || !h->has_stream)

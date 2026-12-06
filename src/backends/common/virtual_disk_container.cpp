@@ -378,6 +378,25 @@ DynamicVhdBlockImagePort::DynamicVhdBlockImagePort(std::unique_ptr<BlockImagePor
     valid_ = true;
 }
 
+std::vector<uint8_t> *DynamicVhdBlockImagePort::get_bitmap_locked(uint32_t block_idx,
+                                                                  uint64_t blk_file_off) {
+    auto it = bitmap_map_.find(block_idx);
+    if (it != bitmap_map_.end()) {
+        bitmap_lru_.splice(bitmap_lru_.begin(), bitmap_lru_, it->second);
+        return &it->second->data;
+    }
+    std::vector<uint8_t> bm(bitmap_size_);
+    if (!inner_->pread(bm.data(), bitmap_size_, blk_file_off))
+        return nullptr;
+    if (bitmap_lru_.size() >= kMaxCachedBitmaps) {
+        bitmap_map_.erase(bitmap_lru_.back().block_idx);
+        bitmap_lru_.pop_back();
+    }
+    bitmap_lru_.push_front(BitmapCacheEntry{block_idx, std::move(bm)});
+    bitmap_map_[block_idx] = bitmap_lru_.begin();
+    return &bitmap_lru_.begin()->data;
+}
+
 bool DynamicVhdBlockImagePort::pread(void *buf, size_t size, uint64_t offset) {
     if (!is_open()) return false;
     if (size == 0) return true;
@@ -389,7 +408,6 @@ bool DynamicVhdBlockImagePort::pread(void *buf, size_t size, uint64_t offset) {
     auto *dst = static_cast<uint8_t *>(buf);
     size_t remain = size;
     uint64_t cur = offset;
-    std::vector<uint8_t> bm;
 
     while (remain > 0) {
         const uint32_t blk_idx = static_cast<uint32_t>(cur / block_size_);
@@ -406,8 +424,8 @@ bool DynamicVhdBlockImagePort::pread(void *buf, size_t size, uint64_t offset) {
                 blk_file_off > backing_size_ - 512ull ||
                 blk_total > backing_size_ - 512ull - blk_file_off)
                 return false;
-            bm.resize(bitmap_size_);
-            if (!inner_->pread(bm.data(), bitmap_size_, blk_file_off))
+            const std::vector<uint8_t> *bm = get_bitmap_locked(blk_idx, blk_file_off);
+            if (!bm)
                 return false;
 
             size_t sub_done = 0;
@@ -417,15 +435,25 @@ bool DynamicVhdBlockImagePort::pread(void *buf, size_t size, uint64_t offset) {
                 const uint32_t in_sec = blk_off % 512u;
                 const size_t sec_chunk = std::min<size_t>(chunk - sub_done, 512u - in_sec);
 
-                const bool present = (bm[sec_idx >> 3] & (0x80u >> (sec_idx & 7u))) != 0;
+                const bool present = ((*bm)[sec_idx >> 3] & (0x80u >> (sec_idx & 7u))) != 0;
                 if (!present) {
                     std::memset(dst + sub_done, 0, sec_chunk);
+                    sub_done += sec_chunk;
                 } else {
-                    if (!inner_->pread(dst + sub_done, sec_chunk,
+                    // 合并连续存在扇区，避免逐 512B 调用 inner_->pread
+                    size_t run_len = sec_chunk;
+                    uint32_t next_sec = sec_idx + 1u;
+                    while (sub_done + run_len < chunk &&
+                           next_sec < sectors_per_block_ &&
+                           (((*bm)[next_sec >> 3] & (0x80u >> (next_sec & 7u))) != 0)) {
+                        run_len += std::min<size_t>(chunk - (sub_done + run_len), 512u);
+                        ++next_sec;
+                    }
+                    if (!inner_->pread(dst + sub_done, run_len,
                                        blk_file_off + bitmap_size_ + blk_off))
                         return false;
+                    sub_done += run_len;
                 }
-                sub_done += sec_chunk;
             }
         }
 
@@ -467,6 +495,12 @@ bool DynamicVhdBlockImagePort::allocate_block_locked(uint32_t block_idx) {
 
     bat_[block_idx] = new_sec;
     backing_size_ = alloc_off + total_blk_bytes + 512ull;
+    // 新分配块位图全 0，顺手失效旧缓存或写入全 0 位图
+    auto old = bitmap_map_.find(block_idx);
+    if (old != bitmap_map_.end()) {
+        old->second->data.assign(bitmap_size_, 0);
+        bitmap_lru_.splice(bitmap_lru_.begin(), bitmap_lru_, old->second);
+    }
     return true;
 }
 
@@ -480,7 +514,6 @@ bool DynamicVhdBlockImagePort::pwrite(const void *buf, size_t size, uint64_t off
     const auto *src = static_cast<const uint8_t *>(buf);
     size_t remain = size;
     uint64_t cur = offset;
-    std::vector<uint8_t> bm;
 
     while (remain > 0) {
         const uint32_t blk_idx = static_cast<uint32_t>(cur / block_size_);
@@ -496,8 +529,8 @@ bool DynamicVhdBlockImagePort::pwrite(const void *buf, size_t size, uint64_t off
         if (!inner_->pwrite(src, chunk, blk_file_off + bitmap_size_ + in_blk))
             return false;
 
-        bm.resize(bitmap_size_);
-        if (!inner_->pread(bm.data(), bitmap_size_, blk_file_off))
+        std::vector<uint8_t> *bm = get_bitmap_locked(blk_idx, blk_file_off);
+        if (!bm)
             return false;
 
         const uint32_t start_sec = in_blk / 512u;
@@ -505,13 +538,19 @@ bool DynamicVhdBlockImagePort::pwrite(const void *buf, size_t size, uint64_t off
         bool bm_dirty = false;
         for (uint32_t s = start_sec; s <= end_sec; ++s) {
             const uint8_t mask = static_cast<uint8_t>(0x80u >> (s & 7u));
-            if ((bm[s >> 3] & mask) == 0) {
-                bm[s >> 3] |= mask;
+            if (((*bm)[s >> 3] & mask) == 0) {
+                (*bm)[s >> 3] |= mask;
                 bm_dirty = true;
             }
         }
-        if (bm_dirty && !inner_->pwrite(bm.data(), bitmap_size_, blk_file_off))
+        if (bm_dirty && !inner_->pwrite(bm->data(), bitmap_size_, blk_file_off)) {
+            auto bad = bitmap_map_.find(blk_idx);
+            if (bad != bitmap_map_.end()) {
+                bitmap_lru_.erase(bad->second);
+                bitmap_map_.erase(bad);
+            }
             return false;
+        }
 
         src += chunk;
         cur += chunk;

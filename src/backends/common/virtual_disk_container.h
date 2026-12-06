@@ -37,7 +37,14 @@ public:
     uint32_t block_size() const noexcept { return block_size_; }
 
 private:
+    static constexpr size_t kMaxCachedBitmaps = 128;
+    struct BitmapCacheEntry {
+        uint32_t block_idx = 0;
+        std::vector<uint8_t> data;
+    };
+
     bool allocate_block_locked(uint32_t block_idx);
+    std::vector<uint8_t> *get_bitmap_locked(uint32_t block_idx, uint64_t blk_file_off);
 
     std::unique_ptr<BlockImagePort> inner_;
     uint64_t backing_size_ = 0;
@@ -49,6 +56,8 @@ private:
     uint32_t sectors_per_block_ = 0;
     uint8_t footer_cache_[512] = {};
     std::vector<uint32_t> bat_;
+    std::list<BitmapCacheEntry> bitmap_lru_;
+    std::unordered_map<uint32_t, std::list<BitmapCacheEntry>::iterator> bitmap_map_;
     std::mutex mu_;
     bool valid_ = false;
 };

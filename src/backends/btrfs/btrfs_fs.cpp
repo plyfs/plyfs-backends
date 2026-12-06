@@ -895,8 +895,23 @@ int BtrfsFs::read(void *fh, void *buf, size_t size, uint64_t offset, size_t *byt
     auto *of = static_cast<OpenFile *>(fh);
     if (!of || !loaded_) return EBADF;
     std::lock_guard<std::mutex> lk(mu_);
+    if (!of->extents_loaded && of->size > 0) {
+        const DiskKey min_k{of->inode, kExtentDataKey, 0};
+        const DiskKey max_k{of->inode, kExtentDataKey, (std::numeric_limits<uint64_t>::max)()};
+        auto cb = [](const DiskKey &k, const uint8_t *data, uint32_t sz, void *vctx) -> bool {
+            auto *list = static_cast<std::vector<CachedExtentItem> *>(vctx);
+            if (list->size() >= 131072u) return false;
+            list->push_back(CachedExtentItem{k.offset, std::vector<uint8_t>(data, data + sz)});
+            return true;
+        };
+        of->extents.clear();
+        if (!scan_tree(of->root_bytenr, of->root_level, min_k, max_k, cb, &of->extents))
+            return EIO;
+        of->extents_loaded = true;
+    }
     return read_file_data(of->root_bytenr, of->root_level, of->inode, of->size,
-                          buf, size, offset, bytes_read);
+                          buf, size, offset, bytes_read,
+                          of->extents_loaded ? &of->extents : nullptr);
 }
 
 const std::vector<uint8_t> *BtrfsFs::lookup_cached_extent(const ExtentCacheKey &key) const {
@@ -929,36 +944,49 @@ void BtrfsFs::insert_cached_extent(const ExtentCacheKey &key, std::vector<uint8_
 
 int BtrfsFs::read_file_data(uint64_t root_bytenr, uint8_t root_level, uint64_t ino,
                             uint64_t file_size, void *buf, size_t size,
-                            uint64_t offset, size_t *bytes_read) const {
+                            uint64_t offset, size_t *bytes_read,
+                            const std::vector<CachedExtentItem> *cached_extents) const {
     if (bytes_read) *bytes_read = 0;
     if (offset >= file_size || size == 0)
         return 0;
     const size_t want = static_cast<size_t>(std::min<uint64_t>(file_size - offset, size));
     std::memset(buf, 0, want);
 
-    struct ExtentItem {
-        uint64_t file_offset;
-        std::vector<uint8_t> raw;
-    };
-    std::vector<ExtentItem> extents;
+    std::vector<CachedExtentItem> local_extents;
+    const std::vector<CachedExtentItem> *extents_ptr = cached_extents;
     const uint64_t max_off = (offset > (std::numeric_limits<uint64_t>::max)() - want)
                                  ? (std::numeric_limits<uint64_t>::max)()
                                  : (offset + want);
-    const DiskKey min_k{ino, kExtentDataKey, 0};
-    const DiskKey max_k{ino, kExtentDataKey, max_off};
+    if (!extents_ptr) {
+        const DiskKey min_k{ino, kExtentDataKey, 0};
+        const DiskKey max_k{ino, kExtentDataKey, max_off};
 
-    auto cb = [](const DiskKey &k, const uint8_t *data, uint32_t sz, void *vctx) -> bool {
-        auto *list = static_cast<std::vector<ExtentItem> *>(vctx);
-        if (list->size() >= 131072u) return false;
-        list->push_back(ExtentItem{k.offset, std::vector<uint8_t>(data, data + sz)});
-        return true;
-    };
+        auto cb = [](const DiskKey &k, const uint8_t *data, uint32_t sz, void *vctx) -> bool {
+            auto *list = static_cast<std::vector<CachedExtentItem> *>(vctx);
+            if (list->size() >= 131072u) return false;
+            list->push_back(CachedExtentItem{k.offset, std::vector<uint8_t>(data, data + sz)});
+            return true;
+        };
 
-    if (!scan_tree(root_bytenr, root_level, min_k, max_k, cb, &extents))
-        return EIO;
+        if (!scan_tree(root_bytenr, root_level, min_k, max_k, cb, &local_extents))
+            return EIO;
+        extents_ptr = &local_extents;
+    }
+
+    const auto &extents = *extents_ptr;
+    // 二分定位首个可能覆盖 [offset, max_off) 的 extent（退后 1 项避免错过从 file_offset < offset 起步的区间）
+    auto start_it = std::upper_bound(
+        extents.begin(), extents.end(), offset,
+        [](uint64_t off, const CachedExtentItem &e) { return off < e.file_offset; });
+    if (start_it != extents.begin()) {
+        --start_it;
+    }
 
     uint8_t *dst = static_cast<uint8_t *>(buf);
-    for (const auto &ext : extents) {
+    for (auto it = start_it; it != extents.end(); ++it) {
+        const auto &ext = *it;
+        if (ext.file_offset >= max_off)
+            break;
         if (ext.raw.size() < 21)
             continue;
         const uint64_t ram_bytes = rd64(ext.raw.data() + 8);

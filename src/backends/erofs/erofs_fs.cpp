@@ -594,32 +594,36 @@ bool ErofsFs::map_compressed_extent(const InodeInfo &in,
     return true;
 }
 
-const std::vector<uint8_t> *ErofsFs::lookup_cached_extent(uint64_t nid, uint64_t logical_start) {
+std::shared_ptr<const std::vector<uint8_t>> ErofsFs::lookup_cached_extent(uint64_t nid, uint64_t logical_start) {
+    std::lock_guard<std::mutex> clk(cache_mu_);
     const CacheKey key{nid, logical_start};
     auto it = cache_map_.find(key);
     if (it == cache_map_.end())
         return nullptr;
     cache_lru_.splice(cache_lru_.begin(), cache_lru_, it->second);
-    return &it->second->data;
+    return it->second->data;
 }
 
-void ErofsFs::insert_cached_extent(uint64_t nid, uint64_t logical_start, std::vector<uint8_t> data) {
-    if (data.size() > kExtentCacheMaxBytes)
+void ErofsFs::insert_cached_extent(uint64_t nid,
+                                   uint64_t logical_start,
+                                   std::shared_ptr<const std::vector<uint8_t>> data) {
+    if (!data || data->size() > kExtentCacheMaxBytes)
         return;
+    std::lock_guard<std::mutex> clk(cache_mu_);
     const CacheKey key{nid, logical_start};
     auto old = cache_map_.find(key);
     if (old != cache_map_.end()) {
-        cache_bytes_ -= old->second->data.size();
+        cache_bytes_ -= old->second->data->size();
         cache_lru_.erase(old->second);
         cache_map_.erase(old);
     }
-    while (cache_bytes_ + data.size() > kExtentCacheMaxBytes && !cache_lru_.empty()) {
+    while (cache_bytes_ + data->size() > kExtentCacheMaxBytes && !cache_lru_.empty()) {
         const auto &back = cache_lru_.back();
-        cache_bytes_ -= back.data.size();
+        cache_bytes_ -= back.data->size();
         cache_map_.erase(back.key);
         cache_lru_.pop_back();
     }
-    cache_bytes_ += data.size();
+    cache_bytes_ += data->size();
     cache_lru_.push_front(CacheEntry{key, std::move(data)});
     cache_map_.emplace(key, cache_lru_.begin());
 }
@@ -750,16 +754,14 @@ bool ErofsFs::read_compressed_data(const InodeInfo &in,
         if (!map_compressed_extent(in, cur, &ext))
             return false;
 
-        const std::vector<uint8_t> *cached = lookup_cached_extent(in.nid, ext.logical_start);
-        std::vector<uint8_t> local_buf;
+        std::shared_ptr<const std::vector<uint8_t>> cached = lookup_cached_extent(in.nid, ext.logical_start);
         if (!cached) {
-            if (!decompress_extent(in, ext, &local_buf))
+            auto fresh = std::make_shared<std::vector<uint8_t>>();
+            if (!decompress_extent(in, ext, fresh.get()))
                 return false;
-            if (local_buf.size() <= kExtentCacheMaxBytes) {
-                insert_cached_extent(in.nid, ext.logical_start, std::move(local_buf));
-                cached = lookup_cached_extent(in.nid, ext.logical_start);
-            } else {
-                cached = &local_buf;
+            cached = fresh;
+            if (fresh->size() <= kExtentCacheMaxBytes) {
+                insert_cached_extent(in.nid, ext.logical_start, cached);
             }
         }
         const uint64_t intra = cur - ext.logical_start;
@@ -964,7 +966,6 @@ int ErofsFs::read(void *fh, void *buf, size_t size, uint64_t offset, size_t *byt
     if (bytes_read) *bytes_read = 0;
     if (!fh) return EBADF;
     auto *h = static_cast<ErofsOpenHandle *>(fh);
-    std::lock_guard<std::mutex> lk(mu_);
     if (!loaded_) return EIO;
     InodeInfo in{};
     in.nid = h->nid;

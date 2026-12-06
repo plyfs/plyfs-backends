@@ -128,7 +128,7 @@ private:
 
     struct CacheEntry {
         CacheKey key;
-        std::vector<uint8_t> data;
+        std::shared_ptr<const std::vector<uint8_t>> data;
     };
 
     bool load_superblock();
@@ -140,8 +140,8 @@ private:
     bool read_legacy_lcluster(const InodeInfo &in, uint64_t lcn, LclusterInfo *out) const;
     bool map_compressed_extent(const InodeInfo &in, uint64_t offset, CompressedExtent *ext_out, int recurse_depth = 0) const;
     bool decompress_extent(const InodeInfo &in, const CompressedExtent &ext, std::vector<uint8_t> *out);
-    const std::vector<uint8_t> *lookup_cached_extent(uint64_t nid, uint64_t logical_start);
-    void insert_cached_extent(uint64_t nid, uint64_t logical_start, std::vector<uint8_t> data);
+    std::shared_ptr<const std::vector<uint8_t>> lookup_cached_extent(uint64_t nid, uint64_t logical_start);
+    void insert_cached_extent(uint64_t nid, uint64_t logical_start, std::shared_ptr<const std::vector<uint8_t>> data);
 
     bool list_dir_inode(const InodeInfo &dir, std::vector<DirItem> *out);
     bool split_path(const char *path, std::vector<std::string> *parts) const;
@@ -161,6 +161,7 @@ private:
     uint64_t packed_nid_ = 0;
     uint32_t lzma_dict_size_ = 8u * 1024u * 1024u;
 
+    mutable std::mutex cache_mu_;
     std::list<CacheEntry> cache_lru_;
     std::unordered_map<CacheKey, std::list<CacheEntry>::iterator, CacheKeyHash> cache_map_;
     size_t cache_bytes_ = 0;

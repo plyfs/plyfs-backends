@@ -69,11 +69,18 @@ private:
         std::vector<Stripe> stripes;
     };
 
+    struct CachedExtentItem {
+        uint64_t file_offset = 0;
+        std::vector<uint8_t> raw;
+    };
+
     struct OpenFile {
         uint64_t root_bytenr = 0;
         uint8_t root_level = 0;
         uint64_t inode = 0;
         uint64_t size = 0;
+        bool extents_loaded = false;
+        std::vector<CachedExtentItem> extents;
     };
 
     struct InodeData {
@@ -144,7 +151,8 @@ private:
     void insert_cached_extent(const ExtentCacheKey &key, std::vector<uint8_t> data) const;
     int read_file_data(uint64_t root_bytenr, uint8_t root_level, uint64_t ino,
                        uint64_t file_size, void *buf, size_t size,
-                       uint64_t offset, size_t *bytes_read) const;
+                       uint64_t offset, size_t *bytes_read,
+                       const std::vector<CachedExtentItem> *cached_extents = nullptr) const;
 
     std::unique_ptr<unionfs_backends::BlockImagePort> port_;
     std::string root_utf8_;

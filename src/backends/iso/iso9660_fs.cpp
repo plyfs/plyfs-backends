@@ -351,7 +351,6 @@ int Iso9660Fs::read(void *fh, void *buf, size_t size, uint64_t offset, size_t *b
     if (bytes_read) *bytes_read = 0;
     if (!fh) return EBADF;
     auto *h = static_cast<IsoOpenHandle *>(fh);
-    std::lock_guard<std::mutex> lk(mu_);
     if (!loaded_) return EIO;
     if (offset >= h->file_size || size == 0) return 0;
     const size_t avail = static_cast<size_t>(std::min<uint64_t>(size, h->file_size - offset));
