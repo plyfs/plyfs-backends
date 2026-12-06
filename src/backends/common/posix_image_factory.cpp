@@ -360,7 +360,9 @@ PosixImageInspectResult inspect_posix_image_utf8(const std::string &spec_utf8) {
     } else {
         auto raw = std::make_unique<FileBlockImagePort>(base_path, /*readonly=*/true);
         if (raw && raw->is_open()) {
-            if (Qcow2BlockImagePort::is_qcow2(raw.get())) {
+            if (SeekableZstdBlockImagePort::is_seekable_zstd(raw.get())) {
+                res.container_chain.push_back("seekable-zstd");
+            } else if (Qcow2BlockImagePort::is_qcow2(raw.get())) {
                 res.container_chain.push_back("qcow2");
             } else if (VhdxBlockImagePort::is_vhdx(raw.get())) {
                 res.container_chain.push_back("vhdx");

@@ -1081,4 +1081,160 @@ bool Qcow2BlockImagePort::pwrite(const void *, size_t, uint64_t) {
     return false;
 }
 
+// =========================================================================
+// SeekableZstdBlockImagePort
+// =========================================================================
+
+bool SeekableZstdBlockImagePort::is_seekable_zstd(BlockImagePort *inner) {
+    if (!inner || !inner->is_open()) return false;
+    const uint64_t fsz = inner->size();
+    // Minimal seek table skippable frame: 8B header + 9B footer = 17 bytes
+    if (fsz < 17ull) return false;
+
+    uint8_t footer[9] = {};
+    if (!inner->pread(footer, sizeof(footer), fsz - sizeof(footer)))
+        return false;
+    const uint32_t num_frames = rd32_le(footer + 0);
+    const uint8_t desc = footer[4];
+    const uint32_t seek_magic = rd32_le(footer + 5);
+    if (seek_magic != kSeekTableFooterMagic) return false;
+    if ((desc & 0x7Fu) != 0) return false;
+    if (num_frames == 0 || num_frames > kMaxFrames) return false;
+
+    const uint64_t entry_sz = ((desc & 0x80u) != 0) ? 12ull : 8ull;
+    const uint64_t payload_sz = static_cast<uint64_t>(num_frames) * entry_sz + 9ull;
+    if (payload_sz > 0xFFFFFFFFull || payload_sz + 8ull > fsz) return false;
+
+    uint8_t hdr[8] = {};
+    const uint64_t table_start = fsz - (payload_sz + 8ull);
+    if (!inner->pread(hdr, sizeof(hdr), table_start))
+        return false;
+    return rd32_le(hdr + 0) == kSkippableSeekMagic &&
+           rd32_le(hdr + 4) == static_cast<uint32_t>(payload_sz);
+}
+
+SeekableZstdBlockImagePort::SeekableZstdBlockImagePort(std::unique_ptr<BlockImagePort> inner)
+    : inner_(std::move(inner)) {
+    if (!is_seekable_zstd(inner_.get()))
+        return;
+
+    const uint64_t fsz = inner_->size();
+    uint8_t footer[9] = {};
+    if (!inner_->pread(footer, sizeof(footer), fsz - sizeof(footer)))
+        return;
+    const uint32_t num_frames = rd32_le(footer + 0);
+    const uint8_t desc = footer[4];
+    const size_t entry_sz = ((desc & 0x80u) != 0) ? 12u : 8u;
+    const uint64_t entries_bytes = static_cast<uint64_t>(num_frames) * entry_sz;
+    const uint64_t payload_sz = entries_bytes + 9ull;
+    const uint64_t table_start = fsz - (payload_sz + 8ull);
+
+    if (entries_bytes > 32ull * 1024ull * 1024ull)
+        return;
+    std::vector<uint8_t> raw(static_cast<size_t>(entries_bytes));
+    if (entries_bytes > 0 && !inner_->pread(raw.data(), raw.size(), table_start + 8ull))
+        return;
+
+    frames_.reserve(num_frames);
+    uint64_t comp_off = 0;
+    uint64_t decomp_off = 0;
+    for (uint32_t i = 0; i < num_frames; ++i) {
+        const uint8_t *ep = raw.data() + static_cast<size_t>(i) * entry_sz;
+        const uint32_t c_sz = rd32_le(ep + 0);
+        const uint32_t d_sz = rd32_le(ep + 4);
+        if (c_sz == 0 || d_sz > kMaxDecompFrameBytes)
+            return;
+        if (comp_off > table_start || c_sz > table_start - comp_off)
+            return;
+        if (decomp_off > (std::numeric_limits<uint64_t>::max)() - d_sz)
+            return;
+        if (d_sz > 0) {
+            frames_.push_back(SeekFrame{comp_off, c_sz, decomp_off, d_sz});
+        }
+        comp_off += c_sz;
+        decomp_off += d_sz;
+    }
+    virtual_size_ = decomp_off;
+    valid_ = true;
+}
+
+std::shared_ptr<const std::vector<uint8_t>> SeekableZstdBlockImagePort::read_frame(uint32_t frame_idx) {
+    if (frame_idx >= frames_.size())
+        return nullptr;
+    {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        auto it = frame_map_.find(frame_idx);
+        if (it != frame_map_.end()) {
+            frame_lru_.splice(frame_lru_.begin(), frame_lru_, it->second);
+            global_io_diagnostics().record_l1_hit(1);
+            return it->second->data;
+        }
+    }
+
+    global_io_diagnostics().record_miss(1);
+    const SeekFrame &f = frames_[frame_idx];
+    std::vector<uint8_t> comp(f.comp_size);
+    if (!inner_->pread(comp.data(), comp.size(), f.comp_offset))
+        return nullptr;
+
+    auto plain = std::make_shared<std::vector<uint8_t>>(f.decomp_size);
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!qcow2_decompress_zstd(comp.data(), comp.size(), plain->data(), plain->size()))
+        return nullptr;
+    const auto t1 = std::chrono::steady_clock::now();
+    const uint64_t decomp_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+    global_io_diagnostics().record_decompression(decomp_ns, 1);
+
+    if (plain->size() <= kMaxFrameCacheBytes) {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        if (frame_map_.find(frame_idx) == frame_map_.end()) {
+            while (frame_cache_bytes_ + plain->size() > kMaxFrameCacheBytes && !frame_lru_.empty()) {
+                frame_cache_bytes_ -= frame_lru_.back().data->size();
+                frame_map_.erase(frame_lru_.back().frame_idx);
+                frame_lru_.pop_back();
+            }
+            frame_cache_bytes_ += plain->size();
+            frame_lru_.push_front(CachedFrame{frame_idx, plain});
+            frame_map_[frame_idx] = frame_lru_.begin();
+        }
+    }
+    return plain;
+}
+
+bool SeekableZstdBlockImagePort::pread(void *buf, size_t size, uint64_t offset) {
+    if (!is_open()) return false;
+    if (size == 0) return true;
+    if (offset > virtual_size_ || size > virtual_size_ - offset)
+        return false;
+
+    ScopedLogicalReadTracker io_tracker;
+    auto *dst = static_cast<uint8_t *>(buf);
+    size_t done = 0;
+
+    while (done < size) {
+        const uint64_t cur = offset + done;
+        auto it = std::upper_bound(
+            frames_.begin(), frames_.end(), cur,
+            [](uint64_t pos, const SeekFrame &f) { return pos < f.decomp_offset; });
+        if (it == frames_.begin())
+            return false;
+        --it;
+        const uint32_t fi = static_cast<uint32_t>(it - frames_.begin());
+        if (cur < it->decomp_offset || cur >= it->decomp_offset + it->decomp_size)
+            return false;
+
+        auto frame_bytes = read_frame(fi);
+        if (!frame_bytes)
+            return false;
+        const size_t intra = static_cast<size_t>(cur - it->decomp_offset);
+        const size_t take = std::min<size_t>(size - done, frame_bytes->size() - intra);
+        std::memcpy(dst + done, frame_bytes->data() + intra, take);
+        done += take;
+    }
+
+    io_tracker.commit(size);
+    return true;
+}
+
 } // namespace unionfs_backends

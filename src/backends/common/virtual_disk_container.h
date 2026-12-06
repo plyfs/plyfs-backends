@@ -157,4 +157,59 @@ private:
     bool valid_ = false;
 };
 
+/**
+ * Zstd Seekable Format 随机读块容器适配器（Wave-2，纯 MIT，只读）。
+ *
+ * 解析文件末尾的标准 Zstd Seekable Skippable Frame（Magic 0x184D2A5E + Footer Magic 0x8F92EAB1），
+ * 通过 O(log N) 二分查找帧偏移 + 64 MiB 有界 LRU 解压帧缓存，为任意 `.ext4.zst` / `.iso.zst` /
+ * `.img.zst` 镜像提供透明零落盘随机块读能力。
+ */
+class SeekableZstdBlockImagePort final : public BlockImagePort {
+public:
+    explicit SeekableZstdBlockImagePort(std::unique_ptr<BlockImagePort> inner);
+    ~SeekableZstdBlockImagePort() override = default;
+
+    static bool is_seekable_zstd(BlockImagePort *inner);
+
+    bool is_open() const noexcept override { return inner_ && inner_->is_open() && valid_; }
+    bool is_readonly() const noexcept override { return true; }
+    uint64_t size() const noexcept override { return virtual_size_; }
+    bool pread(void *buf, size_t size, uint64_t offset) override;
+    bool pwrite(const void *, size_t, uint64_t) override { return false; }
+    bool flush() override { return true; }
+
+    uint32_t frame_count() const noexcept { return static_cast<uint32_t>(frames_.size()); }
+
+private:
+    struct SeekFrame {
+        uint64_t comp_offset = 0;
+        uint32_t comp_size = 0;
+        uint64_t decomp_offset = 0;
+        uint32_t decomp_size = 0;
+    };
+
+    struct CachedFrame {
+        uint32_t frame_idx = 0;
+        std::shared_ptr<const std::vector<uint8_t>> data;
+    };
+
+    std::shared_ptr<const std::vector<uint8_t>> read_frame(uint32_t frame_idx);
+
+    static constexpr uint32_t kSkippableSeekMagic = 0x184D2A5Eu;
+    static constexpr uint32_t kSeekTableFooterMagic = 0x8F92EAB1u;
+    static constexpr uint32_t kMaxFrames = 1000000u;
+    static constexpr uint32_t kMaxDecompFrameBytes = 64u * 1024u * 1024u;
+    static constexpr size_t kMaxFrameCacheBytes = 64u * 1024u * 1024u;
+
+    std::unique_ptr<BlockImagePort> inner_;
+    std::vector<SeekFrame> frames_;
+    uint64_t virtual_size_ = 0;
+    bool valid_ = false;
+
+    mutable std::mutex cache_mu_;
+    mutable std::list<CachedFrame> frame_lru_;
+    mutable std::unordered_map<uint32_t, std::list<CachedFrame>::iterator> frame_map_;
+    mutable size_t frame_cache_bytes_ = 0;
+};
+
 } // namespace unionfs_backends

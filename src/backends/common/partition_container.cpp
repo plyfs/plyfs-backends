@@ -427,6 +427,15 @@ std::unique_ptr<BlockImagePort> open_block_container(
         port = std::move(sparse);
     }
 
+    if (SeekableZstdBlockImagePort::is_seekable_zstd(port.get())) {
+        auto szst = std::make_unique<SeekableZstdBlockImagePort>(std::move(port));
+        if (!szst->is_open()) {
+            if (error_out) *error_out = "invalid Seekable Zstd container";
+            return nullptr;
+        }
+        port = std::move(szst);
+    }
+
     if (VhdxBlockImagePort::is_vhdx(port.get())) {
         auto vhdx = std::make_unique<VhdxBlockImagePort>(std::move(port));
         if (!vhdx->is_open()) {
