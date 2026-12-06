@@ -937,23 +937,64 @@ int ExfatFs::read(void *fh, void *buf, size_t size, uint64_t offset, size_t *byt
         return 0;
 
     const size_t avail = static_cast<size_t>(std::min<uint64_t>(size, h->data_length - offset));
-    std::vector<uint32_t> chain = get_cluster_chain(h->first_cluster, h->data_length, h->no_fat_chain);
+    std::vector<uint32_t> local_chain;
+    const std::vector<uint32_t> *chain_ptr = nullptr;
+    if (!h->no_fat_chain) {
+        if (is_readonly()) {
+            if (!h->has_cached_chain) {
+                h->cached_chain = get_cluster_chain(h->first_cluster, h->data_length, false);
+                h->has_cached_chain = true;
+            }
+            chain_ptr = &h->cached_chain;
+        } else {
+            local_chain = get_cluster_chain(h->first_cluster, h->data_length, false);
+            chain_ptr = &local_chain;
+        }
+    }
+    const size_t total_clusters = h->no_fat_chain
+        ? static_cast<size_t>((h->data_length + cluster_bytes_ - 1ull) / cluster_bytes_)
+        : chain_ptr->size();
+    auto cluster_at = [&](size_t idx) -> uint32_t {
+        return h->no_fat_chain
+            ? static_cast<uint32_t>(h->first_cluster + static_cast<uint32_t>(idx))
+            : (*chain_ptr)[idx];
+    };
+
     uint8_t *dst = static_cast<uint8_t *>(buf);
     size_t done = 0;
     while (done < avail) {
         const uint64_t pos = offset + done;
         const size_t ci = static_cast<size_t>(pos / cluster_bytes_);
         const uint32_t in_clus = static_cast<uint32_t>(pos % cluster_bytes_);
-        if (ci >= chain.size()) break;
-        const size_t take = std::min<size_t>(avail - done, cluster_bytes_ - in_clus);
+        if (ci >= total_clusters) break;
+        const size_t first_take = std::min<size_t>(avail - done, cluster_bytes_ - in_clus);
         if (pos >= h->valid_data_length) {
-            std::memset(dst + done, 0, take);
+            std::memset(dst + done, 0, first_take);
+            done += first_take;
         } else {
-            std::vector<uint8_t> blk;
-            if (!read_cluster(chain[ci], &blk)) return EIO;
-            std::memcpy(dst + done, blk.data() + in_clus, take);
+            const uint32_t clus = cluster_at(ci);
+            if (clus < 2 || clus >= cluster_count_ + 2) return EIO;
+            // 在 valid_data_length 范围内合并连续簇，零临时 vector 分配直接 pread
+            const size_t max_valid = static_cast<size_t>(
+                std::min<uint64_t>(avail - done, h->valid_data_length - pos));
+            size_t run_take = std::min<size_t>(first_take, max_valid);
+            size_t next_ci = ci + 1u;
+            uint32_t expect_clus = clus + 1u;
+            while (run_take < max_valid &&
+                   next_ci < total_clusters &&
+                   expect_clus < cluster_count_ + 2 &&
+                   run_take < 1024u * 1024u) {
+                if (cluster_at(next_ci) != expect_clus)
+                    break;
+                const size_t step = std::min<size_t>(max_valid - run_take, cluster_bytes_);
+                run_take += step;
+                ++next_ci;
+                ++expect_clus;
+            }
+            if (!port_->pread(dst + done, run_take, cluster_offset(clus) + in_clus))
+                return EIO;
+            done += run_take;
         }
-        done += take;
     }
     if (bytes_read) *bytes_read = done;
     return 0;

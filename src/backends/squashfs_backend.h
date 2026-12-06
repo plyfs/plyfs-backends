@@ -68,6 +68,7 @@ private:
     };
 
     std::unordered_map<std::wstring, SqfsEntry> entries_;
+    std::unordered_map<std::wstring, std::vector<DirEntry>> dir_children_;
     bool index_built_ = false;
 
     // 构建索引

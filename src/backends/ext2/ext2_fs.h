@@ -10,9 +10,28 @@
 
 namespace ext2_backend {
 
+struct Ext2DiskInode {
+    uint16_t mode = 0;
+    uint16_t uid = 0;
+    uint32_t size_lo = 0;
+    uint32_t atime = 0;
+    uint32_t ctime = 0;
+    uint32_t mtime = 0;
+    uint32_t dtime = 0;
+    uint16_t gid = 0;
+    uint16_t links_count = 0;
+    uint32_t blocks_512 = 0;
+    uint32_t flags = 0;
+    uint32_t block[15] = {};
+    uint32_t file_acl_lo = 0;
+    uint32_t dir_acl_or_size_hi = 0;
+};
+
 struct Ext2OpenHandle {
     uint32_t ino = 0;
     bool writeable = false;
+    bool has_cached_inode = false;
+    Ext2DiskInode cached_inode{};
 };
 
 /**
@@ -58,22 +77,7 @@ public:
     std::string root_utf8() const override { return root_utf8_; }
 
 private:
-    struct DiskInode {
-        uint16_t mode = 0;
-        uint16_t uid = 0;
-        uint32_t size_lo = 0;
-        uint32_t atime = 0;
-        uint32_t ctime = 0;
-        uint32_t mtime = 0;
-        uint32_t dtime = 0;
-        uint16_t gid = 0;
-        uint16_t links_count = 0;
-        uint32_t blocks_512 = 0;
-        uint32_t flags = 0;
-        uint32_t block[15] = {};
-        uint32_t file_acl_lo = 0;
-        uint32_t dir_acl_or_size_hi = 0;
-    };
+    using DiskInode = Ext2DiskInode;
 
     struct GroupDesc {
         uint64_t block_bitmap = 0;

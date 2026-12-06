@@ -928,6 +928,10 @@ int Ext2Fs::open(const char *path, bool writeable, void **fh_out) {
     auto *h = new Ext2OpenHandle();
     h->ino = ino;
     h->writeable = writeable;
+    if (is_readonly()) {
+        h->cached_inode = in;
+        h->has_cached_inode = true;
+    }
     *fh_out = h;
     return 0;
 }
@@ -972,7 +976,11 @@ int Ext2Fs::read(void *fh, void *buf, size_t size, uint64_t offset, size_t *byte
     if (!loaded_) return EIO;
 
     DiskInode in;
-    if (!read_inode(h->ino, &in)) return EIO;
+    if (is_readonly() && h->has_cached_inode) {
+        in = h->cached_inode;
+    } else {
+        if (!read_inode(h->ino, &in)) return EIO;
+    }
     const uint64_t fsz = inode_size(in);
     if (offset >= fsz || size == 0)
         return 0;
@@ -984,16 +992,37 @@ int Ext2Fs::read(void *fh, void *buf, size_t size, uint64_t offset, size_t *byte
         const uint64_t pos = offset + done;
         const uint32_t lbn = static_cast<uint32_t>(pos / block_size_);
         const uint32_t in_blk = static_cast<uint32_t>(pos % block_size_);
-        const size_t take = std::min<size_t>(avail - done, block_size_ - in_blk);
+        const size_t first_take = std::min<size_t>(avail - done, block_size_ - in_blk);
         const uint64_t phys = get_file_block(in, lbn);
         if (phys == 0) {
-            std::memset(dst + done, 0, take);
+            std::memset(dst + done, 0, first_take);
+            done += first_take;
         } else {
-            std::vector<uint8_t> blk;
-            if (!read_block(phys, &blk)) return EIO;
-            std::memcpy(dst + done, blk.data() + in_blk, take);
+            if (phys >= blocks_count_ ||
+                phys > (std::numeric_limits<uint64_t>::max)() / block_size_) {
+                return EIO;
+            }
+            // 合并连续物理块为单次直接 pread，避免逐块临时 vector 分配与拷贝
+            size_t run_take = first_take;
+            uint32_t next_lbn = lbn + 1u;
+            uint64_t expect_phys = phys + 1ULL;
+            while (done + run_take < avail &&
+                   expect_phys < blocks_count_ &&
+                   run_take < 1024u * 1024u) {
+                if (get_file_block(in, next_lbn) != expect_phys)
+                    break;
+                const size_t step = std::min<size_t>(avail - (done + run_take), block_size_);
+                run_take += step;
+                ++next_lbn;
+                ++expect_phys;
+            }
+            const uint64_t byte_off = phys * block_size_ + in_blk;
+            if (port_->size() < run_take || byte_off > port_->size() - run_take)
+                return EIO;
+            if (!port_->pread(dst + done, run_take, byte_off))
+                return EIO;
+            done += run_take;
         }
-        done += take;
     }
     if (bytes_read) *bytes_read = done;
     return 0;

@@ -179,10 +179,31 @@ private:
     std::vector<WimNode> nodes_;
     bool loaded_ = false;
 
+    struct ChunkTableKey {
+        uint64_t res_offset = 0;
+        uint16_t part_number = 1;
+        bool operator==(const ChunkTableKey &o) const noexcept {
+            return res_offset == o.res_offset && part_number == o.part_number;
+        }
+    };
+    struct ChunkTableHasher {
+        size_t operator()(const ChunkTableKey &k) const noexcept {
+            return static_cast<size_t>(k.res_offset * 1315423911ULL) ^
+                   (static_cast<size_t>(k.part_number) * 2654435761ULL);
+        }
+    };
+    struct CachedChunkTable {
+        ChunkTableKey key;
+        std::shared_ptr<const std::vector<uint8_t>> data;
+    };
+
     mutable std::mutex cache_mu_;
     mutable std::list<CachedChunk> chunk_lru_;
     mutable std::unordered_map<ChunkCacheKey, std::list<CachedChunk>::iterator, ChunkCacheHasher> chunk_map_;
     mutable size_t chunk_cache_bytes_ = 0;
+    mutable std::list<CachedChunkTable> ctable_lru_;
+    mutable std::unordered_map<ChunkTableKey, std::list<CachedChunkTable>::iterator, ChunkTableHasher> ctable_map_;
+    mutable size_t ctable_cache_bytes_ = 0;
     mutable std::mutex mu_;
 };
 

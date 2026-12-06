@@ -1269,14 +1269,46 @@ bool WimFs::read_resource_range(const WimResource &res,
     if (table_bytes > res.comp_size || table_bytes > 64ULL * 1024ULL * 1024ULL)
         return false;
 
-    std::vector<uint8_t> ctable(static_cast<size_t>(table_bytes));
-    if (table_bytes > 0 && !port->pread(ctable.data(), ctable.size(), res.offset))
-        return false;
+    constexpr size_t kChunkTableCacheMaxBytes = 16ULL * 1024ULL * 1024ULL;
+    std::shared_ptr<const std::vector<uint8_t>> ctable;
+    auto ensure_chunk_table = [&]() -> bool {
+        if (table_bytes == 0 || ctable)
+            return true;
+        const ChunkTableKey tk{res.offset, res.part_number};
+        {
+            std::lock_guard<std::mutex> clk(cache_mu_);
+            auto it = ctable_map_.find(tk);
+            if (it != ctable_map_.end()) {
+                ctable_lru_.splice(ctable_lru_.begin(), ctable_lru_, it->second);
+                ctable = it->second->data;
+                return true;
+            }
+        }
+        auto fresh = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(table_bytes));
+        if (!port->pread(fresh->data(), fresh->size(), res.offset))
+            return false;
+        ctable = fresh;
+        if (fresh->size() <= kChunkTableCacheMaxBytes) {
+            std::lock_guard<std::mutex> clk(cache_mu_);
+            if (ctable_map_.find(tk) == ctable_map_.end()) {
+                while (ctable_cache_bytes_ + fresh->size() > kChunkTableCacheMaxBytes &&
+                       !ctable_lru_.empty()) {
+                    ctable_cache_bytes_ -= ctable_lru_.back().data->size();
+                    ctable_map_.erase(ctable_lru_.back().key);
+                    ctable_lru_.pop_back();
+                }
+                ctable_cache_bytes_ += fresh->size();
+                ctable_lru_.push_front(CachedChunkTable{tk, ctable});
+                ctable_map_[tk] = ctable_lru_.begin();
+            }
+        }
+        return true;
+    };
 
     auto chunk_end_rel = [&](uint64_t ci) -> uint64_t {
         if (ci + 1ULL >= num_chunks)
             return res.comp_size - table_bytes;
-        const uint8_t *ep = ctable.data() + static_cast<size_t>(ci) * entry_w;
+        const uint8_t *ep = ctable->data() + static_cast<size_t>(ci) * entry_w;
         return (entry_w == 4u) ? rd32(ep) : rd64(ep);
     };
 
@@ -1305,6 +1337,8 @@ bool WimFs::read_resource_range(const WimResource &res,
             }
         }
         if (!hit) {
+            if (!ensure_chunk_table())
+                return false;
             const uint64_t rel_start = (ci == 0) ? 0ULL : chunk_end_rel(ci - 1u);
             const uint64_t rel_end = chunk_end_rel(ci);
             if (rel_end < rel_start || rel_end > res.comp_size - table_bytes)

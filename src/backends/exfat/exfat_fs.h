@@ -21,6 +21,8 @@ struct ExfatOpenHandle {
     uint64_t parent_data_length = 0;
     uint32_t entry_index = 0;      // 0x85 File entry index in parent
     uint8_t secondary_count = 0;   // Stream + FileName entries count
+    bool has_cached_chain = false;
+    std::vector<uint32_t> cached_chain;
 };
 
 /**

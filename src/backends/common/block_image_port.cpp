@@ -149,8 +149,8 @@ bool FileBlockImagePort::pread(void *buf, size_t size, uint64_t offset) {
     if (!open_) return false;
     if (size == 0) return true;
     ScopedLogicalReadTracker io_tracker;
-    std::lock_guard<std::mutex> lk(mu_);
 #ifdef _WIN32
+    std::lock_guard<std::mutex> lk(mu_);
     HANDLE h = static_cast<HANDLE>(handle_);
     LARGE_INTEGER pos{};
     pos.QuadPart = static_cast<LONGLONG>(offset);

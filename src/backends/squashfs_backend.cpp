@@ -302,10 +302,22 @@ bool SquashFSBackend::build_index() {
                         "[squashfs] 索引条目达到安全上限 (%zu)，已中止索引构建以避免内存耗尽\n",
                         kSquashfsMaxEntries);
                 entries_.clear();
+                dir_children_.clear();
                 index_built_ = false;
                 return false;
             }
-            entries_[full] = se;
+            auto ins = entries_.emplace(full, se);
+            if (ins.second) {
+                DirEntry de;
+                de.name = se.name;
+                de.file_size = se.size;
+                de.attributes = FILE_ATTRIBUTE_NORMAL;
+                if (se.is_directory) de.attributes |= FILE_ATTRIBUTE_DIRECTORY;
+                de.last_write_time = mtime_to_ft((int64_t)se.mtime);
+                de.last_access_time = de.last_write_time;
+                de.creation_time = de.last_write_time;
+                dir_children_[cur.path].push_back(std::move(de));
+            }
             if (!warned_large && entries_.size() >= kSquashfsWarnEntries) {
                 warned_large = true;
                 fprintf(stderr,
@@ -359,8 +371,18 @@ int SquashFSBackend::stat(const std::wstring &path, FileStat *out) {
 /*  open / read / close                                              */
 /* ================================================================ */
 
+namespace {
+
+struct SqfsOpenHandle {
+    sqfs_inode inode{};
+    uint64_t size = 0;
+};
+
+} // namespace
+
 int SquashFSBackend::open(const std::wstring &path, FileHandle *out, bool) {
-    if (!index_built_ || !out) return EIO;
+    struct sqfs *fs = (struct sqfs *)sqfs_;
+    if (!index_built_ || !out || !fs) return EIO;
     std::wstring np = normalize(path);
     if (np.empty()) return EIO;
 
@@ -368,8 +390,17 @@ int SquashFSBackend::open(const std::wstring &path, FileHandle *out, bool) {
     if (it == entries_.end()) return ENOENT;
     if (it->second.is_directory) return EISDIR;
 
-    std::wstring *stored = new std::wstring(np);
-    *out = (FileHandle)stored;
+    auto *h = new SqfsOpenHandle();
+    h->size = it->second.size;
+    {
+        std::lock_guard<std::mutex> lk(sqfs_mu_);
+        sqfs_err err = sqfs_inode_get(fs, &h->inode, (sqfs_inode_id)it->second.inode_number);
+        if (err != SQFS_OK) {
+            delete h;
+            return EIO;
+        }
+    }
+    *out = (FileHandle)h;
     return 0;
 }
 
@@ -378,26 +409,17 @@ int SquashFSBackend::read(FileHandle fh, void *buf, size_t size,
 {
     struct sqfs *fs = (struct sqfs *)sqfs_;
     if (!fh || !bytes_read || !fs || (size > 0 && !buf)) return EIO;
-    auto *path = (std::wstring *)fh;
+    auto *h = static_cast<SqfsOpenHandle *>(fh);
 
-    // 查找文件 inode
-    auto it = entries_.find(*path);
-    if (it == entries_.end()) return ENOENT;
-    if (size == 0 || offset >= it->second.size) {
+    if (size == 0 || offset >= h->size) {
         *bytes_read = 0;
         return 0;
     }
 
     // libsquash 内部 cache 在非 SQFS_MULTITHREADED 构建下非线程安全，必须串行保护
     std::lock_guard<std::mutex> lk(sqfs_mu_);
-    sqfs_inode inode;
-    sqfs_inode_id iid = (sqfs_inode_id)it->second.inode_number;
-    sqfs_err err = sqfs_inode_get(fs, &inode, iid);
-    if (err != SQFS_OK) return EIO;
-
-    // 读取数据
     sqfs_off_t read_size = (sqfs_off_t)size;
-    err = sqfs_read_range(fs, &inode, (sqfs_off_t)offset, &read_size, buf);
+    sqfs_err err = sqfs_read_range(fs, &h->inode, (sqfs_off_t)offset, &read_size, buf);
     if (err != SQFS_OK && read_size == 0) return EIO;
 
     *bytes_read = (size_t)read_size;
@@ -405,7 +427,7 @@ int SquashFSBackend::read(FileHandle fh, void *buf, size_t size,
 }
 
 int SquashFSBackend::close(FileHandle fh) {
-    if (fh) delete (std::wstring *)fh;
+    if (fh) delete static_cast<SqfsOpenHandle *>(fh);
     return 0;
 }
 
@@ -422,27 +444,7 @@ int SquashFSBackend::readdir(const std::wstring &path, std::vector<DirEntry> *ou
 
 void SquashFSBackend::list_dir(const std::wstring &parent,
                                std::vector<DirEntry> *out) const {
-    std::set<std::wstring> seen;
-
-    for (const auto &kv : entries_) {
-        const std::wstring &entry_path = kv.first;
-        const SqfsEntry &se = kv.second;
-
-        if (entry_path == parent) continue;
-
-        std::wstring ep = parent_dir(entry_path);
-        if (ep != parent) continue;
-        if (seen.find(se.name) != seen.end()) continue;
-        seen.insert(se.name);
-
-        DirEntry de;
-        de.name = se.name;
-        de.file_size = se.size;
-        de.attributes = FILE_ATTRIBUTE_NORMAL;
-        if (se.is_directory) de.attributes |= FILE_ATTRIBUTE_DIRECTORY;
-        de.last_write_time = mtime_to_ft((int64_t)se.mtime);
-        de.last_access_time = de.last_write_time;
-        de.creation_time = de.last_write_time;
-        out->push_back(std::move(de));
-    }
+    auto it = dir_children_.find(parent);
+    if (it == dir_children_.end()) return;
+    out->insert(out->end(), it->second.begin(), it->second.end());
 }
