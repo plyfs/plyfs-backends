@@ -321,6 +321,111 @@ bool FixedVhdBlockImagePort::pwrite(const void *buf, size_t size, uint64_t offse
     return inner_->pwrite(buf, size, offset);
 }
 
+std::unique_ptr<BlockImagePort> unwrap_block_container_port(
+    std::unique_ptr<BlockImagePort> port,
+    bool readonly,
+    uint32_t part_idx,
+    const std::string &part_name,
+    int slot_override,
+    std::string *error_out) {
+    if (!port || !port->is_open()) {
+        if (error_out) *error_out = "block container port is not open";
+        return nullptr;
+    }
+
+    if (SparseBlockImagePort::is_sparse_image(port.get())) {
+        if (!readonly) {
+            if (error_out) *error_out = "Android sparse container is read-only";
+            return nullptr;
+        }
+        auto sparse = std::make_unique<SparseBlockImagePort>(std::move(port));
+        if (!sparse->is_open()) {
+            if (error_out) *error_out = "invalid Android sparse image";
+            return nullptr;
+        }
+        port = std::move(sparse);
+    }
+
+    if (SeekableZstdBlockImagePort::is_seekable_zstd(port.get())) {
+        auto szst = std::make_unique<SeekableZstdBlockImagePort>(std::move(port));
+        if (!szst->is_open()) {
+            if (error_out) *error_out = "invalid Seekable Zstd container";
+            return nullptr;
+        }
+        port = std::move(szst);
+    }
+
+    if (VhdxBlockImagePort::is_vhdx(port.get())) {
+        auto vhdx = std::make_unique<VhdxBlockImagePort>(std::move(port));
+        if (!vhdx->is_open()) {
+            if (error_out) *error_out = "invalid VHDX container";
+            return nullptr;
+        }
+        port = std::move(vhdx);
+    } else if (Qcow2BlockImagePort::is_qcow2(port.get())) {
+        auto qcow2 = std::make_unique<Qcow2BlockImagePort>(std::move(port));
+        if (!qcow2->is_open()) {
+            if (error_out) *error_out = "invalid QCOW2 container";
+            return nullptr;
+        }
+        port = std::move(qcow2);
+    } else if (DynamicVhdBlockImagePort::is_dynamic_vhd(port.get())) {
+        auto dvhd = std::make_unique<DynamicVhdBlockImagePort>(std::move(port));
+        if (!dvhd->is_open()) {
+            if (error_out) *error_out = "invalid dynamic VHD container";
+            return nullptr;
+        }
+        port = std::move(dvhd);
+    } else if (FixedVhdBlockImagePort::is_fixed_vhd(port.get())) {
+        auto vhd = std::make_unique<FixedVhdBlockImagePort>(std::move(port));
+        if (!vhd->is_open()) {
+            if (error_out) *error_out = "invalid fixed VHD container";
+            return nullptr;
+        }
+        port = std::move(vhd);
+    } else if (DmgBlockImagePort::is_dmg(port.get())) {
+        if (!readonly) {
+            if (error_out) *error_out = "UDIF DMG container is read-only";
+            return nullptr;
+        }
+        auto dmg = std::make_unique<DmgBlockImagePort>(std::move(port), error_out);
+        if (!dmg->is_open()) {
+            return nullptr;
+        }
+        port = std::move(dmg);
+    }
+
+    if (part_idx > 0 || !part_name.empty()) {
+        if (AndroidSuperBlockImagePort::is_super_image(port.get())) {
+            if (!readonly) {
+                if (error_out) *error_out = "Android super.img partition is read-only";
+                return nullptr;
+            }
+            if (!part_name.empty()) {
+                return AndroidSuperBlockImagePort::open_super_partition_by_name(
+                    std::move(port), part_name, error_out, slot_override);
+            }
+            return AndroidSuperBlockImagePort::open_super_partition_by_index(
+                std::move(port), part_idx, error_out, slot_override);
+        }
+        if (slot_override >= 0) {
+            if (error_out) *error_out = "#slot=N requires Android super.img";
+            return nullptr;
+        }
+        if (part_idx == 0) {
+            if (error_out) *error_out = "named #part=<name> requires Android super.img";
+            return nullptr;
+        }
+        return PartitionSliceBlockImagePort::open_partition(
+            std::move(port), part_idx, error_out);
+    }
+    if (slot_override >= 0) {
+        if (error_out) *error_out = "#slot=N requires #part=<name|N> on Android super.img";
+        return nullptr;
+    }
+    return port;
+}
+
 std::unique_ptr<BlockImagePort> open_block_container(
     const std::wstring &spec,
     bool readonly,
@@ -423,97 +528,8 @@ std::unique_ptr<BlockImagePort> open_block_container(
         }
     }
 
-    if (SparseBlockImagePort::is_sparse_image(port.get())) {
-        if (!readonly) {
-            if (error_out) *error_out = "Android sparse container is read-only";
-            return nullptr;
-        }
-        auto sparse = std::make_unique<SparseBlockImagePort>(std::move(port));
-        if (!sparse->is_open()) {
-            if (error_out) *error_out = "invalid Android sparse image";
-            return nullptr;
-        }
-        port = std::move(sparse);
-    }
-
-    if (SeekableZstdBlockImagePort::is_seekable_zstd(port.get())) {
-        auto szst = std::make_unique<SeekableZstdBlockImagePort>(std::move(port));
-        if (!szst->is_open()) {
-            if (error_out) *error_out = "invalid Seekable Zstd container";
-            return nullptr;
-        }
-        port = std::move(szst);
-    }
-
-    if (VhdxBlockImagePort::is_vhdx(port.get())) {
-        auto vhdx = std::make_unique<VhdxBlockImagePort>(std::move(port));
-        if (!vhdx->is_open()) {
-            if (error_out) *error_out = "invalid VHDX container";
-            return nullptr;
-        }
-        port = std::move(vhdx);
-    } else if (Qcow2BlockImagePort::is_qcow2(port.get())) {
-        auto qcow2 = std::make_unique<Qcow2BlockImagePort>(std::move(port));
-        if (!qcow2->is_open()) {
-            if (error_out) *error_out = "invalid QCOW2 container";
-            return nullptr;
-        }
-        port = std::move(qcow2);
-    } else if (DynamicVhdBlockImagePort::is_dynamic_vhd(port.get())) {
-        auto dvhd = std::make_unique<DynamicVhdBlockImagePort>(std::move(port));
-        if (!dvhd->is_open()) {
-            if (error_out) *error_out = "invalid dynamic VHD container";
-            return nullptr;
-        }
-        port = std::move(dvhd);
-    } else if (FixedVhdBlockImagePort::is_fixed_vhd(port.get())) {
-        auto vhd = std::make_unique<FixedVhdBlockImagePort>(std::move(port));
-        if (!vhd->is_open()) {
-            if (error_out) *error_out = "invalid fixed VHD container";
-            return nullptr;
-        }
-        port = std::move(vhd);
-    } else if (DmgBlockImagePort::is_dmg(port.get())) {
-        if (!readonly) {
-            if (error_out) *error_out = "UDIF DMG container is read-only";
-            return nullptr;
-        }
-        auto dmg = std::make_unique<DmgBlockImagePort>(std::move(port), error_out);
-        if (!dmg->is_open()) {
-            return nullptr;
-        }
-        port = std::move(dmg);
-    }
-
-    if (part_idx > 0 || !part_name.empty()) {
-        if (AndroidSuperBlockImagePort::is_super_image(port.get())) {
-            if (!readonly) {
-                if (error_out) *error_out = "Android super.img partition is read-only";
-                return nullptr;
-            }
-            if (!part_name.empty()) {
-                return AndroidSuperBlockImagePort::open_super_partition_by_name(
-                    std::move(port), part_name, error_out, slot_override);
-            }
-            return AndroidSuperBlockImagePort::open_super_partition_by_index(
-                std::move(port), part_idx, error_out, slot_override);
-        }
-        if (slot_override >= 0) {
-            if (error_out) *error_out = "#slot=N requires Android super.img";
-            return nullptr;
-        }
-        if (part_idx == 0) {
-            if (error_out) *error_out = "named #part=<name> requires Android super.img";
-            return nullptr;
-        }
-        return PartitionSliceBlockImagePort::open_partition(
-            std::move(port), part_idx, error_out);
-    }
-    if (slot_override >= 0) {
-        if (error_out) *error_out = "#slot=N requires #part=<name|N> on Android super.img";
-        return nullptr;
-    }
-    return port;
+    return unwrap_block_container_port(
+        std::move(port), readonly, part_idx, part_name, slot_override, error_out);
 }
 
 std::unique_ptr<BlockImagePort> open_block_container_utf8(

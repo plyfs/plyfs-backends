@@ -82,6 +82,16 @@ private:
 
 struct HttpRangeOptions;
 
+/// 对已有 BlockImagePort 自动剥离外层容器链（Android Sparse / Seekable Zstd /
+/// VHDX / QCOW2 / Dynamic VHD / Fixed VHD / UDIF DMG）并按需切出指定分区。
+std::unique_ptr<BlockImagePort> unwrap_block_container_port(
+    std::unique_ptr<BlockImagePort> port,
+    bool readonly = true,
+    uint32_t part_index_1based = 0,
+    const std::string &part_name = "",
+    int slot_override = -1,
+    std::string *error_out = nullptr);
+
 /// 解析路径末尾可选的 `#part=N`（1-based）后打开底层容器：
 /// 自动识别 Fixed VHD 并按需切出 MBR/GPT 分区。
 std::unique_ptr<BlockImagePort> open_block_container(

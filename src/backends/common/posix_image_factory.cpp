@@ -359,6 +359,111 @@ std::unique_ptr<plyfs::PosixFsOps> open_posix_image_fs(
     return fs;
 }
 
+std::unique_ptr<plyfs::PosixFsOps> open_posix_image_fs_from_port(
+    std::unique_ptr<BlockImagePort> raw_port,
+    const std::string &format_hint,
+    bool readonly,
+    uint32_t part_index_1based,
+    uint32_t wim_img_idx,
+    std::string *detected_format_out,
+    std::string *error_out) {
+    if (detected_format_out) detected_format_out->clear();
+    if (error_out) error_out->clear();
+    if (!raw_port || !raw_port->is_open()) {
+        if (error_out) *error_out = "custom block source is not open";
+        return nullptr;
+    }
+
+    std::string port_err;
+    auto port = unwrap_block_container_port(
+        std::move(raw_port), readonly, part_index_1based, "", -1, &port_err);
+    if (!port || !port->is_open()) {
+        if (error_out) {
+            *error_out = port_err.empty() ? "failed to unwrap block container" : port_err;
+        }
+        return nullptr;
+    }
+
+    std::string fmt = to_lower_ascii(format_hint);
+    if (fmt == "archive" && zip_backend::ZipFs::probe_port(*port)) {
+        fmt = "zip";
+    }
+    const bool auto_detect = (fmt.empty() || fmt == "auto" || fmt == "image");
+    size_t discovered_partitions = 0;
+
+    if (auto_detect) {
+        fmt = detect_fs_magic_format(*port);
+        if (fmt.empty() && part_index_1based == 0) {
+            if (AndroidSuperBlockImagePort::is_super_image(port.get())) {
+                std::vector<SuperPartitionInfo> sparts;
+                if (AndroidSuperBlockImagePort::list_super_partitions(port.get(), &sparts)) {
+                    discovered_partitions = sparts.size();
+                    for (const auto &sp : sparts) {
+                        if (sp.byte_length == 0) continue;
+                        auto borrow = std::make_unique<BorrowSlicePort>(port.get(), 0, port->size());
+                        std::string sub_err;
+                        auto probe_sub = AndroidSuperBlockImagePort::open_super_partition_by_index(
+                            std::move(borrow), sp.index, &sub_err, -1);
+                        if (!probe_sub || !probe_sub->is_open()) continue;
+                        const std::string sub_fmt = detect_fs_magic_format(*probe_sub);
+                        probe_sub.reset();
+                        if (!sub_fmt.empty()) {
+                            auto opened = AndroidSuperBlockImagePort::open_super_partition_by_index(
+                                std::move(port), sp.index, &sub_err, -1);
+                            if (opened && opened->is_open()) {
+                                port = std::move(opened);
+                                fmt = sub_fmt;
+                            }
+                            break;
+                        }
+                    }
+                }
+            } else {
+                std::vector<PartitionInfo> parts;
+                if (PartitionSliceBlockImagePort::list_partitions(port.get(), &parts)) {
+                    discovered_partitions = parts.size();
+                    for (const auto &p : parts) {
+                        if (p.byte_length == 0) continue;
+                        BorrowSlicePort slice(port.get(), p.byte_offset, p.byte_length);
+                        const std::string sub_fmt = detect_fs_magic_format(slice);
+                        if (!sub_fmt.empty()) {
+                            std::string part_err;
+                            auto opened = PartitionSliceBlockImagePort::open_partition(
+                                std::move(port), p.index, &part_err);
+                            if (opened && opened->is_open()) {
+                                port = std::move(opened);
+                                fmt = sub_fmt;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (fmt.empty()) {
+        if (error_out) {
+            if (discovered_partitions > 0) {
+                *error_out = "unrecognized filesystem in " +
+                             std::to_string(discovered_partitions) +
+                             " partition(s)";
+            } else {
+                *error_out = "unrecognized filesystem image format";
+            }
+        }
+        return nullptr;
+    }
+
+    auto fs = instantiate_fs(std::move(port), fmt, wim_img_idx, error_out);
+    if (!fs) return nullptr;
+    if (detected_format_out) *detected_format_out = fmt;
+    if (fs->is_readonly()) {
+        return std::make_unique<plyfs::CachedPosixFsOps>(std::move(fs));
+    }
+    return fs;
+}
+
 PosixImageInspectResult inspect_posix_image_utf8(const std::string &spec_utf8) {
     PosixImageInspectResult res;
     res.spec = spec_utf8;

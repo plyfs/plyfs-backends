@@ -17,6 +17,7 @@ class PosixFsOps;
 namespace unionfs_backends {
 
 struct HttpRangeOptions;
+class BlockImagePort;
 
 struct PosixImagePartitionSummary {
     uint32_t index = 0;       // 1-based partition index
@@ -52,6 +53,19 @@ std::unique_ptr<plyfs::PosixFsOps> open_posix_image_fs(
     std::string *detected_format_out = nullptr,
     std::string *error_out = nullptr,
     const HttpRangeOptions *http_opts = nullptr);
+
+/**
+ * 从自定义 BlockImagePort（如 Python BlockSource / 内存块源 / 自定义远程或加密分片源）
+ * 自动剥离外层容器链（Sparse / Seekable Zstd / QCOW2 / VHD / VHDX / DMG / 分区表）并打开纯 MIT 文件系统引擎。
+ */
+std::unique_ptr<plyfs::PosixFsOps> open_posix_image_fs_from_port(
+    std::unique_ptr<BlockImagePort> raw_port,
+    const std::string &format_hint = "",
+    bool readonly = true,
+    uint32_t part_index_1based = 0,
+    uint32_t wim_img_idx = 1,
+    std::string *detected_format_out = nullptr,
+    std::string *error_out = nullptr);
 
 /// 探查镜像容器链、分区表、文件系统格式及根目录项（供跨平台 plyfs inspect CLI 调用）。
 PosixImageInspectResult inspect_posix_image_utf8(const std::string &spec_utf8);
