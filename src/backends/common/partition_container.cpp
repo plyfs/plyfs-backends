@@ -324,7 +324,8 @@ bool FixedVhdBlockImagePort::pwrite(const void *buf, size_t size, uint64_t offse
 std::unique_ptr<BlockImagePort> open_block_container(
     const std::wstring &spec,
     bool readonly,
-    std::string *error_out) {
+    std::string *error_out,
+    const HttpRangeOptions *http_opts) {
     std::wstring path = spec;
     uint32_t part_idx = 0;
     std::string part_name;
@@ -400,12 +401,20 @@ std::unique_ptr<BlockImagePort> open_block_container(
             if (error_out) *error_out = "HTTP remote block image is strictly read-only";
             return nullptr;
         }
-        port = std::make_unique<HttpRangeBlockImagePort>(
-            path, HttpRangeBlockImagePort::default_options_from_env());
-        if (!port->is_open()) {
-            if (error_out) *error_out = "HTTP endpoint unreachable or Range unsupported";
+        const HttpRangeOptions effective_http = http_opts
+            ? *http_opts
+            : HttpRangeBlockImagePort::default_options_from_env();
+        auto http_port = std::make_unique<HttpRangeBlockImagePort>(path, effective_http);
+        if (!http_port->is_open()) {
+            if (error_out) {
+                const std::string detail = http_port->last_error();
+                *error_out = detail.empty()
+                    ? std::string("HTTP endpoint unreachable or Range unsupported")
+                    : detail;
+            }
             return nullptr;
         }
+        port = std::move(http_port);
     } else {
         port = std::make_unique<FileBlockImagePort>(path, readonly);
         if (!port->is_open()) {
@@ -510,7 +519,8 @@ std::unique_ptr<BlockImagePort> open_block_container(
 std::unique_ptr<BlockImagePort> open_block_container_utf8(
     const std::string &spec_utf8,
     bool readonly,
-    std::string *error_out) {
+    std::string *error_out,
+    const HttpRangeOptions *http_opts) {
     std::wstring ws;
     size_t i = 0;
     while (i < spec_utf8.size()) {
@@ -563,7 +573,7 @@ std::unique_ptr<BlockImagePort> open_block_container_utf8(
 #endif
         i += adv;
     }
-    return open_block_container(ws, readonly, error_out);
+    return open_block_container(ws, readonly, error_out, http_opts);
 }
 
 } // namespace unionfs_backends

@@ -21,6 +21,12 @@ namespace unionfs_backends {
 /// 判断路径是否为 http:// 或 https:// 远程 URL（大小写不敏感）。
 bool is_http_url(const std::wstring &path) noexcept;
 
+enum class HttpCacheMode : uint8_t {
+    Sparse = 0,
+    None = 1,
+    Full = 2,
+};
+
 struct HttpRangeOptions {
     uint32_t block_size = 64u * 1024u;
     size_t memory_cache_bytes = 32u * 1024u * 1024u;
@@ -38,6 +44,16 @@ struct HttpRangeOptions {
     std::wstring proxy_url;      // 空=系统自动代理(loopback 直连); "direct"/"none"=NO_PROXY; 或 "http://host:port" / "host:port"
     std::wstring proxy_bypass;
     bool allow_offline_cache_fallback = false;
+
+    // v0.3.5 Phase 2：三档缓存策略、预算回收、Range 降级与一致性校验
+    HttpCacheMode cache_mode = HttpCacheMode::Sparse;
+    std::wstring cache_dir;
+    uint64_t cache_budget_bytes = 0;
+    bool fallback_download = false;
+    bool adaptive_block_size = false;
+    bool verify_fingerprint = true;
+    uint32_t slow_rtt_warn_ms = 500u;
+    bool fallback_on_slow_network = false;
 };
 
 struct HttpRangeStats {
@@ -55,6 +71,14 @@ struct HttpRangeStats {
     uint32_t peak_concurrent_requests = 0;
     bool offline_mode = false;
     bool l2_complete = false;
+
+    // v0.3.5 Phase 2 扩展观测字段
+    bool range_supported = true;
+    bool remote_changed_detected = false;
+    bool full_download_used = false;
+    bool slow_network_detected = false;
+    uint32_t probe_rtt_ms = 0;
+    uint32_t effective_block_size = 0;
 };
 
 /**
@@ -80,6 +104,12 @@ public:
                                               uint64_t *total_size_out = nullptr,
                                               uint64_t *cached_blocks_out = nullptr,
                                               uint64_t *total_blocks_out = nullptr);
+    static bool punch_sparse_hole(const std::wstring &path, uint64_t offset, uint64_t length);
+    static uint64_t evict_cache_dir_to_budget(const std::wstring &cache_dir,
+                                              uint64_t max_bytes,
+                                              const std::wstring &keep_path = {});
+    static std::wstring default_cache_directory();
+    static bool parse_cache_mode(const std::string &mode_str, HttpCacheMode *out) noexcept;
 
     bool is_open() const noexcept override { return open_; }
     bool is_readonly() const noexcept override { return true; }
@@ -89,6 +119,9 @@ public:
     bool flush() override { return true; }
 
     HttpRangeStats stats() const;
+    std::string last_error() const;
+    uint64_t content_fingerprint() const noexcept { return content_fingerprint_; }
+    const std::wstring &effective_cache_path() const noexcept { return resolved_cache_path_; }
     bool is_offline_mode() const noexcept { return offline_mode_; }
     bool is_l2_complete() const noexcept;
     const std::string &etag() const noexcept { return etag_; }
@@ -107,8 +140,10 @@ private:
     };
 
     bool probe_remote();
+    bool compute_remote_fingerprint(uint64_t *fp_out);
+    bool try_full_download_or_reuse();
     void init_l2_sparse_cache();
-    bool init_l2_offline_fallback();
+    bool init_l2_offline_fallback(bool verify_expected_validator = false);
     void close_l2_sparse_cache();
     bool read_block(uint64_t block_idx, uint8_t *copy_out, size_t intra, size_t chunk);
     bool ensure_block_loaded_sync(uint64_t block_idx, bool is_readahead);
@@ -125,18 +160,28 @@ private:
 
     std::wstring url_;
     HttpRangeOptions opts_;
+    std::wstring resolved_cache_path_;
     std::wstring sanitized_headers_w_;
     std::string etag_;
     std::string last_modified_;
+    std::string last_error_;
     uint64_t total_size_ = 0;
+    uint64_t content_fingerprint_ = 0;
     uint32_t block_size_ = 64u * 1024u;
     uint32_t max_concurrent_ = 4u;
     uint32_t readahead_blocks_ = 4u;
     uint32_t max_retries_ = 3u;
+    uint32_t probe_rtt_ms_ = 0;
     uint64_t num_blocks_ = 0;
     uint64_t cached_blocks_count_ = 0;
     bool open_ = false;
     bool offline_mode_ = false;
+    bool range_supported_ = true;
+    bool remote_changed_detected_ = false;
+    bool full_download_used_ = false;
+    bool slow_network_detected_ = false;
+    bool probe_server_responded_ = false;
+    bool probe_has_explicit_length_ = false;
 
     mutable std::mutex mu_;
     std::condition_variable in_flight_cv_;
@@ -160,6 +205,7 @@ private:
 
     void *sparse_file_ = nullptr;
     void *bitmap_file_ = nullptr;
+    size_t bitmap_header_size_ = 44u;
     std::vector<uint8_t> disk_bitmap_;
     HttpRangeStats stats_{};
 };

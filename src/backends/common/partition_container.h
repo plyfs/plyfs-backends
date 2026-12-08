@@ -80,17 +80,21 @@ private:
     bool valid_ = false;
 };
 
+struct HttpRangeOptions;
+
 /// 解析路径末尾可选的 `#part=N`（1-based）后打开底层容器：
 /// 自动识别 Fixed VHD 并按需切出 MBR/GPT 分区。
 std::unique_ptr<BlockImagePort> open_block_container(
     const std::wstring &spec,
     bool readonly = false,
-    std::string *error_out = nullptr);
+    std::string *error_out = nullptr,
+    const HttpRangeOptions *http_opts = nullptr);
 
 /// UTF-8 跨平台便捷入口（供 Linux/POSIX 宿主的 std::string 路径直接打开容器链）。
 std::unique_ptr<BlockImagePort> open_block_container_utf8(
     const std::string &spec_utf8,
     bool readonly = false,
-    std::string *error_out = nullptr);
+    std::string *error_out = nullptr,
+    const HttpRangeOptions *http_opts = nullptr);
 
 } // namespace unionfs_backends

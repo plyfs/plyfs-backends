@@ -1,8 +1,13 @@
 #include "http_range_port.h"
 #include "io_diagnostics.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
 
 namespace unionfs_backends {
 namespace {
@@ -11,6 +16,7 @@ constexpr uint64_t kMaxHttpRemoteImageBytes = (16ULL << 40);
 constexpr size_t kMaxHttpBitmapBytes = (64u << 20);
 constexpr size_t kMaxHttpResponseBodyBytes = (16u << 20);
 constexpr uint64_t kMaxHttpDownloadFileBytes = (512ULL << 20);
+constexpr size_t kHttpFingerprintEdgeBytes = 4096u;
 
 inline bool compute_http_block_bitmap_layout(uint64_t total_size,
                                              uint32_t block_size,
@@ -29,7 +35,213 @@ inline bool compute_http_block_bitmap_layout(uint64_t total_size,
     return true;
 }
 
+inline uint64_t fnv1a_64_bytes(const uint8_t *data, size_t len) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+inline uint64_t fnv1a_64_common(const std::string &s) noexcept {
+    return fnv1a_64_bytes(reinterpret_cast<const uint8_t *>(s.data()), s.size());
+}
+
+inline bool is_strong_etag(const std::string &etag) noexcept {
+    if (etag.empty())
+        return false;
+    if (etag.size() >= 2 && (etag[0] == 'W' || etag[0] == 'w') && etag[1] == '/')
+        return false;
+    return true;
+}
+
+inline uint64_t compute_validator_hash_common(const std::string &etag,
+                                              const std::string &last_modified) noexcept {
+    return fnv1a_64_common(etag + "|" + last_modified);
+}
+
+inline uint64_t compute_head_tail_fingerprint(uint64_t total_size,
+                                              const uint8_t *head,
+                                              size_t head_len,
+                                              const uint8_t *tail,
+                                              size_t tail_len) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (int b = 0; b < 8; ++b) {
+        h ^= static_cast<uint8_t>((total_size >> (b * 8)) & 0xFFULL);
+        h *= 1099511628211ULL;
+    }
+    for (size_t i = 0; i < head_len; ++i) {
+        h ^= head[i];
+        h *= 1099511628211ULL;
+    }
+    for (size_t i = 0; i < tail_len; ++i) {
+        h ^= tail[i];
+        h *= 1099511628211ULL;
+    }
+    return h == 0 ? 1ULL : h;
+}
+
+inline uint32_t resolve_adaptive_block_size(uint32_t requested_block_size,
+                                            uint32_t probe_rtt_ms,
+                                            bool adaptive) noexcept {
+    const uint32_t base = std::clamp<uint32_t>(requested_block_size, 4096u, 4u * 1024u * 1024u);
+    if (!adaptive)
+        return base;
+    if (probe_rtt_ms >= 250u)
+        return std::min<uint32_t>(4u * 1024u * 1024u, std::max<uint32_t>(base, 512u * 1024u));
+    if (probe_rtt_ms >= 80u)
+        return std::min<uint32_t>(4u * 1024u * 1024u, std::max<uint32_t>(base, 256u * 1024u));
+    return base;
+}
+
+#pragma pack(push, 1)
+struct DiskBitmapHeaderV1 {
+    char magic[8];
+    uint64_t total_size;
+    uint32_t block_size;
+    uint64_t validator_hash;
+    uint64_t num_blocks;
+};
+struct DiskBitmapHeaderV2 {
+    char magic[8];
+    uint64_t total_size;
+    uint32_t block_size;
+    uint64_t validator_hash;
+    uint64_t num_blocks;
+    uint64_t content_fingerprint;
+};
+#pragma pack(pop)
+static_assert(sizeof(DiskBitmapHeaderV1) == 36, "DiskBitmapHeaderV1 size");
+static_assert(sizeof(DiskBitmapHeaderV2) == 44, "DiskBitmapHeaderV2 size");
+
+inline bool parse_bitmap_header_bytes(const uint8_t *hdr_bytes,
+                                      size_t len,
+                                      uint64_t *total_size_out,
+                                      uint32_t *block_size_out,
+                                      uint64_t *validator_hash_out,
+                                      uint64_t *num_blocks_out,
+                                      uint64_t *fingerprint_out,
+                                      size_t *hdr_size_out,
+                                      bool *is_v2_out) noexcept {
+    if (!hdr_bytes || len < sizeof(DiskBitmapHeaderV1))
+        return false;
+    uint64_t t_size = 0;
+    uint32_t b_size = 0;
+    uint64_t val_hash = 0;
+    uint64_t n_blocks = 0;
+    uint64_t fp = 0;
+    size_t hdr_sz = 0;
+    bool is_v2 = false;
+    if (std::memcmp(hdr_bytes, "UFSHTTP2", 8) == 0 && len >= sizeof(DiskBitmapHeaderV2)) {
+        DiskBitmapHeaderV2 h2{};
+        std::memcpy(&h2, hdr_bytes, sizeof(h2));
+        t_size = h2.total_size;
+        b_size = h2.block_size;
+        val_hash = h2.validator_hash;
+        n_blocks = h2.num_blocks;
+        fp = h2.content_fingerprint;
+        hdr_sz = sizeof(DiskBitmapHeaderV2);
+        is_v2 = true;
+    } else if (std::memcmp(hdr_bytes, "UFSHTTP1", 8) == 0) {
+        DiskBitmapHeaderV1 h1{};
+        std::memcpy(&h1, hdr_bytes, sizeof(h1));
+        t_size = h1.total_size;
+        b_size = h1.block_size;
+        val_hash = h1.validator_hash;
+        n_blocks = h1.num_blocks;
+        hdr_sz = sizeof(DiskBitmapHeaderV1);
+    } else {
+        return false;
+    }
+    if (b_size < 4096u || b_size > 4u * 1024u * 1024u)
+        return false;
+    uint64_t exp_blocks = 0;
+    if (!compute_http_block_bitmap_layout(t_size, b_size, &exp_blocks, nullptr) ||
+        exp_blocks == 0 || n_blocks != exp_blocks)
+        return false;
+    if (total_size_out) *total_size_out = t_size;
+    if (block_size_out) *block_size_out = b_size;
+    if (validator_hash_out) *validator_hash_out = val_hash;
+    if (num_blocks_out) *num_blocks_out = n_blocks;
+    if (fingerprint_out) *fingerprint_out = fp;
+    if (hdr_size_out) *hdr_size_out = hdr_sz;
+    if (is_v2_out) *is_v2_out = is_v2;
+    return true;
+}
+
+inline uint64_t count_bitmap_bits_common(const std::vector<uint8_t> &bm, uint64_t num_blocks) noexcept {
+    uint64_t total = 0;
+    const uint64_t full_bytes = num_blocks / 8ULL;
+    const size_t limit = std::min<size_t>(static_cast<size_t>(full_bytes), bm.size());
+    for (size_t i = 0; i < limit; ++i) {
+        uint8_t v = bm[i];
+        while (v != 0) {
+            v &= static_cast<uint8_t>(v - 1u);
+            ++total;
+        }
+    }
+    const uint32_t rem = static_cast<uint32_t>(num_blocks % 8ULL);
+    if (rem > 0 && full_bytes < bm.size()) {
+        const uint8_t mask = static_cast<uint8_t>((1u << rem) - 1u);
+        uint8_t v = static_cast<uint8_t>(bm[static_cast<size_t>(full_bytes)] & mask);
+        while (v != 0) {
+            v &= static_cast<uint8_t>(v - 1u);
+            ++total;
+        }
+    }
+    return total;
+}
+
+inline std::string hex_u64_common(uint64_t v) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(16, '0');
+    for (int i = 15; i >= 0; --i) {
+        out[static_cast<size_t>(i)] = kHex[v & 0xFULL];
+        v >>= 4u;
+    }
+    return out;
+}
+
 } // namespace
+
+bool HttpRangeBlockImagePort::parse_cache_mode(const std::string &mode_str, HttpCacheMode *out) noexcept {
+    if (!out)
+        return false;
+    size_t s = 0;
+    while (s < mode_str.size() && (mode_str[s] == ' ' || mode_str[s] == '\t' || mode_str[s] == '\r' || mode_str[s] == '\n'))
+        ++s;
+    size_t e = mode_str.size();
+    while (e > s && (mode_str[e - 1] == ' ' || mode_str[e - 1] == '\t' || mode_str[e - 1] == '\r' || mode_str[e - 1] == '\n'))
+        --e;
+    std::string low;
+    low.reserve(e - s);
+    for (size_t i = s; i < e; ++i) {
+        unsigned char c = static_cast<unsigned char>(mode_str[i]);
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<unsigned char>(c - 'A' + 'a');
+        low.push_back(static_cast<char>(c));
+    }
+    if (low == "sparse") {
+        *out = HttpCacheMode::Sparse;
+        return true;
+    }
+    if (low == "none") {
+        *out = HttpCacheMode::None;
+        return true;
+    }
+    if (low == "full") {
+        *out = HttpCacheMode::Full;
+        return true;
+    }
+    return false;
+}
+
+std::string HttpRangeBlockImagePort::last_error() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return last_error_;
+}
+
 } // namespace unionfs_backends
 
 #ifdef _WIN32
@@ -363,37 +575,7 @@ uint32_t compute_retry_delay_ms(const HttpRangeOptions &opts,
     return static_cast<uint32_t>(std::min<uint64_t>(backoff, max_ms));
 }
 
-uint64_t fnv1a_64(const std::string &s) noexcept {
-    uint64_t h = 14695981039346656037ULL;
-    for (unsigned char c : s) {
-        h ^= c;
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
 
-uint64_t count_bitmap_bits(const std::vector<uint8_t> &bm, uint64_t num_blocks) noexcept {
-    uint64_t total = 0;
-    const uint64_t full_bytes = num_blocks / 8ULL;
-    const size_t limit = std::min<size_t>(static_cast<size_t>(full_bytes), bm.size());
-    for (size_t i = 0; i < limit; ++i) {
-        uint8_t v = bm[i];
-        while (v != 0) {
-            v &= static_cast<uint8_t>(v - 1u);
-            ++total;
-        }
-    }
-    const uint32_t rem = static_cast<uint32_t>(num_blocks % 8ULL);
-    if (rem > 0 && full_bytes < bm.size()) {
-        const uint8_t mask = static_cast<uint8_t>((1u << rem) - 1u);
-        uint8_t v = static_cast<uint8_t>(bm[static_cast<size_t>(full_bytes)] & mask);
-        while (v != 0) {
-            v &= static_cast<uint8_t>(v - 1u);
-            ++total;
-        }
-    }
-    return total;
-}
 
 struct ScopedWinHttp {
     const WinHttpApi &api;
@@ -521,17 +703,6 @@ bool perform_http_request(const std::wstring &url,
     return true;
 }
 
-#pragma pack(push, 1)
-struct DiskBitmapHeader {
-    char magic[8];
-    uint64_t total_size;
-    uint32_t block_size;
-    uint64_t validator_hash;
-    uint64_t num_blocks;
-};
-#pragma pack(pop)
-static_assert(sizeof(DiskBitmapHeader) == 36, "DiskBitmapHeader size");
-
 bool write_handle_at(HANDLE h, uint64_t offset, const void *buf, DWORD len) {
     OVERLAPPED ov{};
     ov.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFULL);
@@ -556,6 +727,14 @@ bool read_env_wstring(const wchar_t *name, std::wstring *out) {
     return true;
 }
 
+bool read_env_wstring_prefer(const wchar_t *primary, const wchar_t *secondary, std::wstring *out) {
+    if (primary && read_env_wstring(primary, out))
+        return true;
+    if (secondary && read_env_wstring(secondary, out))
+        return true;
+    return false;
+}
+
 bool read_env_u32(const wchar_t *name, uint32_t *out) {
     std::wstring val;
     if (!read_env_wstring(name, &val)) return false;
@@ -564,6 +743,105 @@ bool read_env_u32(const wchar_t *name, uint32_t *out) {
         return false;
     *out = static_cast<uint32_t>(parsed);
     return true;
+}
+
+bool read_env_u32_prefer(const wchar_t *primary, const wchar_t *secondary, uint32_t *out) {
+    if (primary && read_env_u32(primary, out))
+        return true;
+    if (secondary && read_env_u32(secondary, out))
+        return true;
+    return false;
+}
+
+bool read_env_u64(const wchar_t *name, uint64_t *out) {
+    std::wstring val;
+    if (!read_env_wstring(name, &val)) return false;
+    return parse_u64_strict(wide_to_ascii_lower(val), out);
+}
+
+bool parse_env_bool_w(const std::wstring &val_w) noexcept {
+    const std::string low = wide_to_ascii_lower(val_w);
+    return low == "1" || low == "true" || low == "yes" || low == "on";
+}
+
+bool ensure_directory_recursive_w(const std::wstring &dir) {
+    if (dir.empty())
+        return false;
+    std::wstring normalized = dir;
+    while (normalized.size() > 3 && (normalized.back() == L'\\' || normalized.back() == L'/'))
+        normalized.pop_back();
+    const DWORD attr = GetFileAttributesW(normalized.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES)
+        return (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+    size_t pos = 0;
+    if (normalized.size() >= 2 && normalized[1] == L':')
+        pos = 2;
+    else if (normalized.size() >= 2 && (normalized[0] == L'\\' || normalized[0] == L'/'))
+        pos = 2;
+
+    while (pos < normalized.size()) {
+        const size_t next = normalized.find_first_of(L"\\/", pos + 1);
+        const std::wstring sub = (next == std::wstring::npos) ? normalized : normalized.substr(0, next);
+        if (!sub.empty() && sub.back() != L':') {
+            if (!CreateDirectoryW(sub.c_str(), nullptr)) {
+                const DWORD err = GetLastError();
+                if (err != ERROR_ALREADY_EXISTS)
+                    return false;
+            }
+        }
+        if (next == std::wstring::npos)
+            break;
+        pos = next + 1;
+    }
+    const DWORD final_attr = GetFileAttributesW(normalized.c_str());
+    return final_attr != INVALID_FILE_ATTRIBUTES && (final_attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+std::wstring parent_directory_w(const std::wstring &path) {
+    const size_t sep = path.find_last_of(L"\\/");
+    if (sep == std::wstring::npos || sep == 0)
+        return {};
+    if (sep == 2 && path[1] == L':')
+        return path.substr(0, 3);
+    return path.substr(0, sep);
+}
+
+std::wstring build_cache_file_in_dir_w(const std::wstring &dir,
+                                       const std::wstring &url,
+                                       const wchar_t *ext) {
+    std::wstring base = dir;
+    if (!base.empty() && base.back() != L'\\' && base.back() != L'/')
+        base.push_back(L'\\');
+    const uint64_t h = fnv1a_64_common(wide_to_utf8_ascii(url));
+    const std::string hx = hex_u64_common(h);
+    std::wstring hx_w(hx.begin(), hx.end());
+    return base + L"plyhttp_" + hx_w + (ext ? ext : L".img");
+}
+
+std::wstring normalize_win_path_key(const std::wstring &p) {
+    std::wstring out;
+    out.reserve(p.size());
+    for (wchar_t ch : p) {
+        if (ch == L'/') ch = L'\\';
+        else ch = towlower(ch);
+        out.push_back(ch);
+    }
+    return out;
+}
+
+bool punch_handle_zero_data(HANDLE h, uint64_t offset, uint64_t length) {
+    if (h == INVALID_HANDLE_VALUE || length == 0)
+        return false;
+    if (length > static_cast<uint64_t>((std::numeric_limits<LONGLONG>::max)()) ||
+        offset > static_cast<uint64_t>((std::numeric_limits<LONGLONG>::max)()) - length)
+        return false;
+    DWORD tmp = 0;
+    DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &tmp, nullptr);
+    FILE_ZERO_DATA_INFORMATION fzd{};
+    fzd.FileOffset.QuadPart = static_cast<LONGLONG>(offset);
+    fzd.BeyondFinalZero.QuadPart = static_cast<LONGLONG>(offset + length);
+    return DeviceIoControl(h, FSCTL_SET_ZERO_DATA, &fzd, sizeof(fzd), nullptr, 0, &tmp, nullptr) != FALSE;
 }
 
 } // namespace
@@ -576,38 +854,204 @@ bool is_http_url(const std::wstring &path) noexcept {
     return false;
 }
 
+std::wstring HttpRangeBlockImagePort::default_cache_directory() {
+    std::wstring base;
+    if (!read_env_wstring_prefer(L"LOCALAPPDATA", L"TEMP", &base) &&
+        !read_env_wstring(L"TMP", &base)) {
+        base = L".";
+    }
+    if (!base.empty() && base.back() != L'\\' && base.back() != L'/')
+        base.push_back(L'\\');
+    return base + L"plyfs\\http_cache";
+}
+
+bool HttpRangeBlockImagePort::punch_sparse_hole(const std::wstring &path,
+                                                uint64_t offset,
+                                                uint64_t length) {
+    if (path.empty() || length == 0)
+        return false;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return false;
+    const bool ok = punch_handle_zero_data(h, offset, length);
+    CloseHandle(h);
+    return ok;
+}
+
+uint64_t HttpRangeBlockImagePort::evict_cache_dir_to_budget(const std::wstring &cache_dir,
+                                                            uint64_t max_bytes,
+                                                            const std::wstring &keep_path) {
+    if (cache_dir.empty() || max_bytes == 0)
+        return 0;
+
+    std::wstring search_pat = cache_dir;
+    if (!search_pat.empty() && search_pat.back() != L'\\' && search_pat.back() != L'/')
+        search_pat.push_back(L'\\');
+    const std::wstring dir_prefix = search_pat;
+    search_pat += L"*";
+
+    WIN32_FIND_DATAW ffd{};
+    HANDLE fh = FindFirstFileW(search_pat.c_str(), &ffd);
+    if (fh == INVALID_HANDLE_VALUE)
+        return 0;
+
+    struct FileRec {
+        std::wstring full_path;
+        uint64_t size = 0;
+        uint64_t mtime = 0;
+        bool is_bmp = false;
+    };
+    std::vector<FileRec> all_files;
+    uint64_t total_bytes = 0;
+
+    do {
+        if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+            continue;
+        const std::wstring name(ffd.cFileName);
+        if (name == L"." || name == L"..")
+            continue;
+        const uint64_t sz = (static_cast<uint64_t>(ffd.nFileSizeHigh) << 32) |
+                            static_cast<uint64_t>(ffd.nFileSizeLow);
+        const uint64_t mt = (static_cast<uint64_t>(ffd.ftLastWriteTime.dwHighDateTime) << 32) |
+                            static_cast<uint64_t>(ffd.ftLastWriteTime.dwLowDateTime);
+        const bool is_bmp = name.size() > 4 &&
+                            _wcsicmp(name.c_str() + name.size() - 4, L".bmp") == 0;
+        all_files.push_back({dir_prefix + name, sz, mt, is_bmp});
+        total_bytes += sz;
+    } while (FindNextFileW(fh, &ffd));
+    FindClose(fh);
+
+    if (total_bytes <= max_bytes)
+        return 0;
+
+    const std::wstring keep_key = normalize_win_path_key(keep_path);
+    const std::wstring keep_bmp_key = keep_key.empty() ? L"" : (keep_key + L".bmp");
+
+    std::unordered_map<std::wstring, uint64_t> bmp_sizes;
+    for (const auto &f : all_files) {
+        if (f.is_bmp)
+            bmp_sizes[normalize_win_path_key(f.full_path)] = f.size;
+    }
+
+    std::vector<FileRec> candidates;
+    candidates.reserve(all_files.size());
+    for (const auto &f : all_files) {
+        if (f.is_bmp)
+            continue;
+        const std::wstring key = normalize_win_path_key(f.full_path);
+        if (!keep_key.empty() && key == keep_key)
+            continue;
+        candidates.push_back(f);
+    }
+
+    std::sort(candidates.begin(), candidates.end(), [](const FileRec &a, const FileRec &b) {
+        if (a.mtime != b.mtime)
+            return a.mtime < b.mtime;
+        return a.full_path < b.full_path;
+    });
+
+    uint64_t freed_bytes = 0;
+    for (const auto &c : candidates) {
+        if (total_bytes <= max_bytes)
+            break;
+        if (DeleteFileW(c.full_path.c_str())) {
+            freed_bytes += c.size;
+            total_bytes = (total_bytes > c.size) ? (total_bytes - c.size) : 0;
+            const std::wstring bmp = c.full_path + L".bmp";
+            const std::wstring bmp_key = normalize_win_path_key(bmp);
+            if (DeleteFileW(bmp.c_str())) {
+                auto it = bmp_sizes.find(bmp_key);
+                if (it != bmp_sizes.end()) {
+                    freed_bytes += it->second;
+                    total_bytes = (total_bytes > it->second) ? (total_bytes - it->second) : 0;
+                }
+            }
+        }
+    }
+
+    if (total_bytes > max_bytes) {
+        // Also prune orphaned .bmp files if budget is still exceeded
+        for (const auto &f : all_files) {
+            if (!f.is_bmp)
+                continue;
+            const std::wstring key = normalize_win_path_key(f.full_path);
+            if (!keep_bmp_key.empty() && key == keep_bmp_key)
+                continue;
+            if (total_bytes <= max_bytes)
+                break;
+            if (DeleteFileW(f.full_path.c_str())) {
+                freed_bytes += f.size;
+                total_bytes = (total_bytes > f.size) ? (total_bytes - f.size) : 0;
+            }
+        }
+    }
+
+    return freed_bytes;
+}
+
 HttpRangeOptions HttpRangeBlockImagePort::default_options_from_env() {
     HttpRangeOptions opts;
     uint32_t uval = 0;
-    if (read_env_u32(L"UNIONFS_HTTP_MAX_CONCURRENCY", &uval)) {
+    if (read_env_u32_prefer(L"PLYFS_HTTP_MAX_CONCURRENCY", L"UNIONFS_HTTP_MAX_CONCURRENCY", &uval)) {
         opts.max_concurrent_requests = std::clamp<uint32_t>(uval, 1u, 16u);
     }
-    if (read_env_u32(L"UNIONFS_HTTP_READAHEAD_BLOCKS", &uval)) {
+    if (read_env_u32_prefer(L"PLYFS_HTTP_READAHEAD_BLOCKS", L"UNIONFS_HTTP_READAHEAD_BLOCKS", &uval)) {
         opts.readahead_blocks = std::clamp<uint32_t>(uval, 0u, 64u);
     }
-    if (read_env_u32(L"UNIONFS_HTTP_MAX_RETRIES", &uval)) {
+    if (read_env_u32_prefer(L"PLYFS_HTTP_MAX_RETRIES", L"UNIONFS_HTTP_MAX_RETRIES", &uval)) {
         opts.max_retries = std::clamp<uint32_t>(uval, 0u, 10u);
     }
     std::wstring val_w;
-    if (read_env_wstring(L"UNIONFS_HTTP_PROXY", &val_w) ||
+    if (read_env_wstring_prefer(L"PLYFS_HTTP_PROXY", L"UNIONFS_HTTP_PROXY", &val_w) ||
         read_env_wstring(L"HTTPS_PROXY", &val_w) ||
         read_env_wstring(L"HTTP_PROXY", &val_w)) {
         opts.proxy_url = val_w;
     }
-    if (read_env_wstring(L"UNIONFS_HTTP_PROXY_BYPASS", &val_w)) {
+    if (read_env_wstring_prefer(L"PLYFS_HTTP_PROXY_BYPASS", L"UNIONFS_HTTP_PROXY_BYPASS", &val_w)) {
         opts.proxy_bypass = val_w;
     }
-    if (read_env_wstring(L"UNIONFS_HTTP_OFFLINE_CACHE", &val_w)) {
-        const std::string low = wide_to_ascii_lower(val_w);
-        opts.allow_offline_cache_fallback = (low == "1" || low == "true" || low == "yes");
+    if (read_env_wstring_prefer(L"PLYFS_HTTP_OFFLINE_CACHE", L"UNIONFS_HTTP_OFFLINE_CACHE", &val_w)) {
+        opts.allow_offline_cache_fallback = parse_env_bool_w(val_w);
     }
-    if (read_env_wstring(L"UNIONFS_HTTP_BEARER_TOKEN", &val_w)) {
+    if (read_env_wstring(L"PLYFS_HTTP_CACHE_MODE", &val_w)) {
+        HttpCacheMode mode = opts.cache_mode;
+        if (parse_cache_mode(wide_to_utf8_ascii(val_w), &mode))
+            opts.cache_mode = mode;
+    }
+    if (read_env_wstring(L"PLYFS_HTTP_CACHE_FILE", &val_w)) {
+        opts.sparse_cache_path = val_w;
+    }
+    if (read_env_wstring(L"PLYFS_HTTP_CACHE_DIR", &val_w)) {
+        opts.cache_dir = val_w;
+    }
+    uint64_t u64val = 0;
+    if (read_env_u64(L"PLYFS_HTTP_CACHE_BUDGET_BYTES", &u64val)) {
+        opts.cache_budget_bytes = u64val;
+    }
+    if (read_env_wstring(L"PLYFS_HTTP_FALLBACK_DOWNLOAD", &val_w)) {
+        opts.fallback_download = parse_env_bool_w(val_w);
+    }
+    if (read_env_wstring(L"PLYFS_HTTP_FALLBACK_ON_SLOW", &val_w)) {
+        opts.fallback_on_slow_network = parse_env_bool_w(val_w);
+    }
+    if (read_env_wstring(L"PLYFS_HTTP_ADAPTIVE_BLOCK", &val_w)) {
+        opts.adaptive_block_size = parse_env_bool_w(val_w);
+    }
+    if (read_env_wstring(L"PLYFS_HTTP_VERIFY_FINGERPRINT", &val_w)) {
+        opts.verify_fingerprint = parse_env_bool_w(val_w);
+    }
+    if (read_env_u32(L"PLYFS_HTTP_SLOW_RTT_MS", &uval)) {
+        opts.slow_rtt_warn_ms = uval;
+    }
+    if (read_env_wstring_prefer(L"PLYFS_HTTP_BEARER_TOKEN", L"UNIONFS_HTTP_BEARER_TOKEN", &val_w)) {
         const std::string tok = wide_to_utf8_ascii(val_w);
         if (!tok.empty()) {
             opts.custom_headers.emplace_back("Authorization", "Bearer " + tok);
         }
     }
-    if (read_env_wstring(L"UNIONFS_HTTP_HEADERS", &val_w)) {
+    if (read_env_wstring_prefer(L"PLYFS_HTTP_HEADERS", L"UNIONFS_HTTP_HEADERS", &val_w)) {
         const std::string hdrs = wide_to_utf8_ascii(val_w);
         size_t pos = 0;
         while (pos < hdrs.size()) {
@@ -654,28 +1098,31 @@ bool HttpRangeBlockImagePort::inspect_l2_cache_completeness(
         return false;
     }
 
-    DiskBitmapHeader hdr{};
+    uint8_t hdr_buf[sizeof(DiskBitmapHeaderV2)]{};
     LARGE_INTEGER sf_sz{}, bf_sz{};
     bool ok = false;
     if (GetFileSizeEx(sf, &sf_sz) && GetFileSizeEx(bf, &bf_sz) &&
-        static_cast<uint64_t>(bf_sz.QuadPart) >= sizeof(DiskBitmapHeader) &&
-        read_handle_at(bf, 0, &hdr, sizeof(hdr))) {
-        if (std::memcmp(hdr.magic, "UFSHTTP1", 8) == 0 &&
-            hdr.block_size >= 4096u &&
-            hdr.block_size <= 4u * 1024u * 1024u &&
-            static_cast<uint64_t>(sf_sz.QuadPart) == hdr.total_size) {
-            uint64_t exp_blocks = 0;
+        static_cast<uint64_t>(bf_sz.QuadPart) >= sizeof(DiskBitmapHeaderV1)) {
+        const DWORD to_read = static_cast<DWORD>(std::min<uint64_t>(
+            sizeof(DiskBitmapHeaderV2), static_cast<uint64_t>(bf_sz.QuadPart)));
+        uint64_t hdr_total = 0;
+        uint32_t hdr_blk = 0;
+        uint64_t hdr_vh = 0;
+        uint64_t exp_blocks = 0;
+        uint64_t hdr_fp = 0;
+        size_t hdr_size = 0;
+        if (read_handle_at(bf, 0, hdr_buf, to_read) &&
+            parse_bitmap_header_bytes(hdr_buf, to_read, &hdr_total, &hdr_blk, &hdr_vh,
+                                      &exp_blocks, &hdr_fp, &hdr_size, nullptr) &&
+            static_cast<uint64_t>(sf_sz.QuadPart) == hdr_total) {
             size_t bitmap_bytes = 0;
-            if (compute_http_block_bitmap_layout(hdr.total_size, hdr.block_size, &exp_blocks, &bitmap_bytes) &&
-                hdr.num_blocks == exp_blocks &&
-                exp_blocks > 0 &&
-                static_cast<uint64_t>(bf_sz.QuadPart) == sizeof(DiskBitmapHeader) + bitmap_bytes) {
+            if (compute_http_block_bitmap_layout(hdr_total, hdr_blk, &exp_blocks, &bitmap_bytes) &&
+                static_cast<uint64_t>(bf_sz.QuadPart) == hdr_size + bitmap_bytes) {
                 std::vector<uint8_t> bm(bitmap_bytes, 0);
                 if (bitmap_bytes == 0 ||
-                    read_handle_at(bf, sizeof(DiskBitmapHeader), bm.data(),
-                                   static_cast<DWORD>(bitmap_bytes))) {
-                    const uint64_t cached = count_bitmap_bits(bm, exp_blocks);
-                    if (total_size_out) *total_size_out = hdr.total_size;
+                    read_handle_at(bf, hdr_size, bm.data(), static_cast<DWORD>(bitmap_bytes))) {
+                    const uint64_t cached = count_bitmap_bits_common(bm, exp_blocks);
+                    if (total_size_out) *total_size_out = hdr_total;
                     if (cached_blocks_out) *cached_blocks_out = cached;
                     if (total_blocks_out) *total_blocks_out = exp_blocks;
                     ok = (cached == exp_blocks);
@@ -698,22 +1145,89 @@ HttpRangeBlockImagePort::HttpRangeBlockImagePort(const std::wstring &url,
     max_retries_ = std::clamp<uint32_t>(opts_.max_retries, 0u, 10u);
     sanitized_headers_w_ = build_sanitized_headers_w(opts_.custom_headers);
 
-    if (!is_http_url(url_))
+    if (!is_http_url(url_)) {
+        last_error_ = "invalid http/https url";
         return;
+    }
 
-    if (probe_remote()) {
+    if (opts_.cache_mode == HttpCacheMode::None) {
+        resolved_cache_path_.clear();
+        opts_.sparse_cache_path.clear();
+        opts_.memory_cache_bytes = 0;
+        readahead_blocks_ = 0;
+    } else if (opts_.cache_mode == HttpCacheMode::Full) {
+        if (!opts_.sparse_cache_path.empty()) {
+            resolved_cache_path_ = opts_.sparse_cache_path;
+        } else {
+            const std::wstring dir = opts_.cache_dir.empty() ? default_cache_directory() : opts_.cache_dir;
+            resolved_cache_path_ = build_cache_file_in_dir_w(dir, url_, L".full");
+        }
+    } else {
+        if (!opts_.sparse_cache_path.empty()) {
+            resolved_cache_path_ = opts_.sparse_cache_path;
+        } else if (!opts_.cache_dir.empty()) {
+            resolved_cache_path_ = build_cache_file_in_dir_w(opts_.cache_dir, url_, L".img");
+        }
+    }
+
+    const bool probe_ok = probe_remote();
+    if (opts_.slow_rtt_warn_ms > 0 && probe_rtt_ms_ >= opts_.slow_rtt_warn_ms) {
+        slow_network_detected_ = true;
+    }
+
+    if (opts_.cache_mode == HttpCacheMode::Full) {
+        if ((probe_ok || probe_server_responded_) && try_full_download_or_reuse()) {
+            open_ = true;
+            return;
+        }
+        if (opts_.allow_offline_cache_fallback && init_l2_offline_fallback(false)) {
+            offline_mode_ = true;
+            open_ = true;
+        }
+        return;
+    }
+
+    if (probe_ok) {
+        if (opts_.adaptive_block_size) {
+            block_size_ = resolve_adaptive_block_size(opts_.block_size, probe_rtt_ms_, true);
+        }
         uint64_t blocks = 0;
         if (!compute_http_block_bitmap_layout(total_size_, block_size_, &blocks, nullptr)) {
             total_size_ = 0;
+            last_error_ = "remote image size exceeds supported bitmap layout";
             return;
         }
         num_blocks_ = blocks;
+        if (slow_network_detected_ && opts_.fallback_on_slow_network) {
+            if (resolved_cache_path_.empty()) {
+                const std::wstring dir = opts_.cache_dir.empty() ? default_cache_directory() : opts_.cache_dir;
+                resolved_cache_path_ = build_cache_file_in_dir_w(dir, url_, L".full");
+            }
+            if (try_full_download_or_reuse()) {
+                open_ = true;
+                return;
+            }
+        }
+        if (!resolved_cache_path_.empty() && opts_.verify_fingerprint && total_size_ > 0) {
+            compute_remote_fingerprint(&content_fingerprint_);
+        }
         init_l2_sparse_cache();
         open_ = true;
         return;
     }
 
-    if (opts_.allow_offline_cache_fallback && init_l2_offline_fallback()) {
+    if (!range_supported_ && opts_.fallback_download && probe_server_responded_) {
+        if (resolved_cache_path_.empty()) {
+            const std::wstring dir = opts_.cache_dir.empty() ? default_cache_directory() : opts_.cache_dir;
+            resolved_cache_path_ = build_cache_file_in_dir_w(dir, url_, L".full");
+        }
+        if (try_full_download_or_reuse()) {
+            open_ = true;
+            return;
+        }
+    }
+
+    if (opts_.allow_offline_cache_fallback && init_l2_offline_fallback(false)) {
         offline_mode_ = true;
         open_ = true;
     }
@@ -748,6 +1262,14 @@ bool HttpRangeBlockImagePort::sleep_retry_backoff(uint32_t delay_ms) {
 }
 
 bool HttpRangeBlockImagePort::probe_remote() {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto finish = [&](bool ok) -> bool {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        probe_rtt_ms_ = static_cast<uint32_t>(std::max<int64_t>(0, ms));
+        return ok;
+    };
+
     for (uint32_t attempt = 0; attempt <= max_retries_; ++attempt) {
         DWORD status = 0;
         std::wstring cl_w, ar_w, etag_w, lm_w, ra_w;
@@ -756,76 +1278,276 @@ bool HttpRangeBlockImagePort::probe_remote() {
             url_, L"HEAD", sanitized_headers_w_, opts_,
             &status, &cl_w, &ar_w, nullptr, &etag_w, &lm_w, &ra_w, &has_ra, nullptr);
 
+        if (head_ok)
+            probe_server_responded_ = true;
+
         if (head_ok && status == 200) {
             etag_ = wide_to_utf8_ascii(etag_w);
             last_modified_ = wide_to_utf8_ascii(lm_w);
             uint64_t sz = 0;
             const std::string ar = wide_to_ascii_lower(ar_w);
             const std::string cl = wide_to_ascii_lower(cl_w);
-            if (ar.find("bytes") != std::string::npos && parse_u64_strict(cl, &sz) &&
-                sz > 0 && sz <= kMaxHttpRemoteImageBytes) {
+            const bool valid_cl = parse_u64_strict(cl, &sz) && sz > 0 && sz <= kMaxHttpRemoteImageBytes;
+            if (valid_cl) {
                 total_size_ = sz;
-                return true;
+                probe_has_explicit_length_ = true;
             }
-            break; // HEAD 200 但未声明 Accept-Ranges: bytes，进入 0-0 Range 回退
+            if (ar.find("none") != std::string::npos) {
+                range_supported_ = false;
+                if (opts_.cache_mode == HttpCacheMode::Full)
+                    return finish(false);
+            } else if (ar.find("bytes") != std::string::npos && valid_cl) {
+                range_supported_ = true;
+                return finish(true);
+            }
+            break;
         }
         if (head_ok && !is_retryable_status(status)) {
-            if (status == 405 || status == 501) break; // 不支持 HEAD，转 Range 0-0
-            return false; // 401/403/404 等直接快速失败
+            if (status == 405 || status == 501) break;
+            last_error_ = "HTTP HEAD probe failed with status " + std::to_string(status);
+            return finish(false);
         }
         if (attempt < max_retries_) {
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 ++stats_.retry_attempts;
             }
-            if (!sleep_retry_backoff(compute_retry_delay_ms(opts_, attempt, ra_w, has_ra)))
-                return false;
+            if (!sleep_retry_backoff(compute_retry_delay_ms(opts_, attempt, ra_w, has_ra))) {
+                last_error_ = "HTTP probe aborted while closing";
+                return finish(false);
+            }
         } else if (!head_ok) {
-            // 最后一次连接失败也可能是站点关闭后进入离线探测
-            return false;
+            last_error_ = "HTTP connection failed during HEAD probe";
+            return finish(false);
         }
     }
 
-    // 回退单字节 Range: bytes=0-0 探测
+    // Fallback probe: Range: bytes=0-0 (does not download body when server returns non-206)
     std::wstring range_hdr = sanitized_headers_w_ + L"Range: bytes=0-0\r\n";
     for (uint32_t attempt = 0; attempt <= max_retries_; ++attempt) {
         DWORD rstatus = 0;
-        std::wstring r_cr, r_etag, r_lm, r_ra;
+        std::wstring r_cl, r_cr, r_etag, r_lm, r_ra;
         bool has_ra = false;
         std::vector<uint8_t> r_body;
         const bool ok = perform_http_request(
             url_, L"GET", range_hdr, opts_,
-            &rstatus, nullptr, nullptr, &r_cr, &r_etag, &r_lm, &r_ra, &has_ra, &r_body, 206);
+            &rstatus, &r_cl, nullptr, &r_cr, &r_etag, &r_lm, &r_ra, &has_ra, &r_body, 206);
+        if (ok)
+            probe_server_responded_ = true;
         if (ok && rstatus == 206 && r_body.size() == 1u) {
             uint64_t total = 0;
-            if (!parse_content_range_total(r_cr, 0, 0, &total) || total > kMaxHttpRemoteImageBytes)
-                return false;
+            if (!parse_content_range_total(r_cr, 0, 0, &total) || total > kMaxHttpRemoteImageBytes) {
+                last_error_ = "invalid Content-Range header in 206 probe";
+                return finish(false);
+            }
             total_size_ = total;
+            probe_has_explicit_length_ = true;
+            range_supported_ = true;
             if (etag_.empty() && !r_etag.empty())
                 etag_ = wide_to_utf8_ascii(r_etag);
             if (last_modified_.empty() && !r_lm.empty())
                 last_modified_ = wide_to_utf8_ascii(r_lm);
-            return true;
+            return finish(true);
         }
-        if (ok && !is_retryable_status(rstatus))
-            return false;
+        if (ok && rstatus == 200) {
+            range_supported_ = false;
+            if (total_size_ == 0 && !r_cl.empty()) {
+                uint64_t sz = 0;
+                if (parse_u64_strict(wide_to_ascii_lower(r_cl), &sz) &&
+                    sz > 0 && sz <= kMaxHttpRemoteImageBytes) {
+                    total_size_ = sz;
+                    probe_has_explicit_length_ = true;
+                }
+            }
+            if (etag_.empty() && !r_etag.empty())
+                etag_ = wide_to_utf8_ascii(r_etag);
+            if (last_modified_.empty() && !r_lm.empty())
+                last_modified_ = wide_to_utf8_ascii(r_lm);
+            last_error_ = "HTTP server does not support Range requests (returned HTTP 200); pass --fallback-download or --http-cache full";
+            return finish(false);
+        }
+        if (ok && !is_retryable_status(rstatus)) {
+            last_error_ = "HTTP Range probe failed with status " + std::to_string(rstatus);
+            return finish(false);
+        }
         if (attempt < max_retries_) {
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 ++stats_.retry_attempts;
             }
-            if (!sleep_retry_backoff(compute_retry_delay_ms(opts_, attempt, r_ra, has_ra)))
-                return false;
+            if (!sleep_retry_backoff(compute_retry_delay_ms(opts_, attempt, r_ra, has_ra))) {
+                last_error_ = "HTTP Range probe aborted while closing";
+                return finish(false);
+            }
         }
     }
-    return false;
+    if (last_error_.empty())
+        last_error_ = "HTTP Range probe failed";
+    return finish(false);
+}
+
+bool HttpRangeBlockImagePort::compute_remote_fingerprint(uint64_t *fp_out) {
+    if (fp_out) *fp_out = 0;
+    if (total_size_ == 0 || !range_supported_)
+        return false;
+
+    const size_t head_len = static_cast<size_t>(
+        std::min<uint64_t>(kHttpFingerprintEdgeBytes, total_size_));
+    std::vector<uint8_t> head;
+    if (!fetch_range_exact(0, head_len, &head, nullptr))
+        return false;
+
+    std::vector<uint8_t> tail;
+    if (total_size_ > head_len) {
+        const size_t tail_len = static_cast<size_t>(
+            std::min<uint64_t>(kHttpFingerprintEdgeBytes, total_size_ - head_len));
+        const uint64_t tail_off = total_size_ - tail_len;
+        if (!fetch_range_exact(tail_off, tail_len, &tail, nullptr))
+            return false;
+    }
+
+    const uint64_t fp = compute_head_tail_fingerprint(
+        total_size_, head.data(), head.size(), tail.data(), tail.size());
+    if (fp_out) *fp_out = fp;
+    return true;
+}
+
+bool HttpRangeBlockImagePort::try_full_download_or_reuse() {
+    if (resolved_cache_path_.empty()) {
+        const std::wstring dir = opts_.cache_dir.empty() ? default_cache_directory() : opts_.cache_dir;
+        resolved_cache_path_ = build_cache_file_in_dir_w(dir, url_, L".full");
+    }
+    const std::wstring pdir = parent_directory_w(resolved_cache_path_);
+    if (!pdir.empty() && !ensure_directory_recursive_w(pdir)) {
+        last_error_ = "failed to create http cache directory";
+        return false;
+    }
+    if (opts_.cache_budget_bytes > 0 && !pdir.empty()) {
+        evict_cache_dir_to_budget(pdir, opts_.cache_budget_bytes, resolved_cache_path_);
+    }
+
+    if (init_l2_offline_fallback(true)) {
+        full_download_used_ = true;
+        return true;
+    }
+
+    close_l2_sparse_cache();
+    uint64_t written = 0;
+    std::string dl_etag;
+    int dl_status = 0;
+    if (!download_http_url_to_file(url_, resolved_cache_path_, &written, &dl_etag, &dl_status, &opts_) ||
+        written == 0) {
+        last_error_ = "full HTTP download failed (status=" + std::to_string(dl_status) + ")";
+        return false;
+    }
+
+    if (etag_.empty() && !dl_etag.empty())
+        etag_ = std::move(dl_etag);
+    total_size_ = written;
+    block_size_ = resolve_adaptive_block_size(opts_.block_size, probe_rtt_ms_, opts_.adaptive_block_size);
+
+    uint64_t n_blocks = 0;
+    size_t bm_bytes = 0;
+    if (!compute_http_block_bitmap_layout(total_size_, block_size_, &n_blocks, &bm_bytes) || n_blocks == 0) {
+        last_error_ = "downloaded image exceeds supported bitmap layout";
+        return false;
+    }
+    num_blocks_ = n_blocks;
+    content_fingerprint_ = 0;
+    {
+        HANDLE sf_rd = CreateFileW(resolved_cache_path_.c_str(), GENERIC_READ,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (sf_rd != INVALID_HANDLE_VALUE) {
+            const size_t hl = static_cast<size_t>(std::min<uint64_t>(kHttpFingerprintEdgeBytes, total_size_));
+            std::vector<uint8_t> head(hl);
+            std::vector<uint8_t> tail;
+            const bool h_ok = (hl == 0) || read_handle_at(sf_rd, 0, head.data(), static_cast<DWORD>(hl));
+            if (h_ok && total_size_ > hl) {
+                const size_t tl = static_cast<size_t>(
+                    std::min<uint64_t>(kHttpFingerprintEdgeBytes, total_size_ - hl));
+                tail.resize(tl);
+                if (!read_handle_at(sf_rd, total_size_ - tl, tail.data(), static_cast<DWORD>(tl)))
+                    tail.clear();
+            }
+            if (h_ok) {
+                content_fingerprint_ = compute_head_tail_fingerprint(
+                    total_size_, head.data(), head.size(), tail.data(), tail.size());
+            }
+            CloseHandle(sf_rd);
+        }
+    }
+
+    const std::wstring bmp_path = resolved_cache_path_ + L".bmp";
+    HANDLE bf = CreateFileW(bmp_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (bf == INVALID_HANDLE_VALUE) {
+        last_error_ = "failed to write full download bitmap";
+        return false;
+    }
+
+    DiskBitmapHeaderV2 hdr{};
+    std::memcpy(hdr.magic, "UFSHTTP2", 8);
+    hdr.total_size = total_size_;
+    hdr.block_size = block_size_;
+    hdr.validator_hash = compute_validator_hash_common(etag_, last_modified_);
+    hdr.num_blocks = num_blocks_;
+    hdr.content_fingerprint = content_fingerprint_;
+
+    std::vector<uint8_t> bm(bm_bytes, 0xFFu);
+    const uint32_t rem = static_cast<uint32_t>(num_blocks_ % 8ULL);
+    if (rem > 0 && !bm.empty())
+        bm.back() = static_cast<uint8_t>((1u << rem) - 1u);
+
+    const bool hdr_ok = write_handle_at(bf, 0, &hdr, sizeof(hdr)) &&
+                        (bm_bytes == 0 ||
+                         write_handle_at(bf, sizeof(hdr), bm.data(), static_cast<DWORD>(bm_bytes)));
+    CloseHandle(bf);
+    if (!hdr_ok) {
+        last_error_ = "failed to persist full download bitmap";
+        return false;
+    }
+
+    if (opts_.cache_budget_bytes > 0 && !pdir.empty()) {
+        evict_cache_dir_to_budget(pdir, opts_.cache_budget_bytes, resolved_cache_path_);
+    }
+
+    HANDLE sf = CreateFileW(resolved_cache_path_.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    bf = CreateFileW(bmp_path.c_str(), GENERIC_READ,
+                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (sf == INVALID_HANDLE_VALUE || bf == INVALID_HANDLE_VALUE) {
+        if (sf != INVALID_HANDLE_VALUE) CloseHandle(sf);
+        if (bf != INVALID_HANDLE_VALUE) CloseHandle(bf);
+        last_error_ = "failed to reopen full download cache handles";
+        return false;
+    }
+
+    bitmap_header_size_ = sizeof(DiskBitmapHeaderV2);
+    disk_bitmap_ = std::move(bm);
+    cached_blocks_count_ = num_blocks_;
+    sparse_file_ = sf;
+    bitmap_file_ = bf;
+    stats_.network_bytes_downloaded += written;
+    full_download_used_ = true;
+    return true;
 }
 
 void HttpRangeBlockImagePort::init_l2_sparse_cache() {
-    if (opts_.sparse_cache_path.empty() || total_size_ == 0)
+    if (resolved_cache_path_.empty() || total_size_ == 0)
         return;
 
-    HANDLE sf = CreateFileW(opts_.sparse_cache_path.c_str(),
+    const std::wstring pdir = parent_directory_w(resolved_cache_path_);
+    if (!pdir.empty()) {
+        ensure_directory_recursive_w(pdir);
+        if (opts_.cache_budget_bytes > 0)
+            evict_cache_dir_to_budget(pdir, opts_.cache_budget_bytes, resolved_cache_path_);
+    }
+
+    HANDLE sf = CreateFileW(resolved_cache_path_.c_str(),
                             GENERIC_READ | GENERIC_WRITE,
                             FILE_SHARE_READ,
                             nullptr,
@@ -841,16 +1563,11 @@ void HttpRangeBlockImagePort::init_l2_sparse_cache() {
     LARGE_INTEGER target_li{};
     target_li.QuadPart = static_cast<LONGLONG>(total_size_);
     LARGE_INTEGER cur_li{};
-    const bool size_matches = GetFileSizeEx(sf, &cur_li) &&
-                              cur_li.QuadPart == target_li.QuadPart;
-    if (!size_matches) {
-        if (!SetFilePointerEx(sf, target_li, nullptr, FILE_BEGIN) || !SetEndOfFile(sf)) {
-            CloseHandle(sf);
-            return;
-        }
-    }
+    const bool has_existing_size = GetFileSizeEx(sf, &cur_li) != FALSE;
+    const uint64_t existing_size = has_existing_size ? static_cast<uint64_t>(cur_li.QuadPart) : 0ULL;
+    const bool size_matches = has_existing_size && cur_li.QuadPart == target_li.QuadPart;
 
-    const std::wstring bmp_path = opts_.sparse_cache_path + L".bmp";
+    const std::wstring bmp_path = resolved_cache_path_ + L".bmp";
     HANDLE bf = CreateFileW(bmp_path.c_str(),
                             GENERIC_READ | GENERIC_WRITE,
                             FILE_SHARE_READ,
@@ -870,35 +1587,68 @@ void HttpRangeBlockImagePort::init_l2_sparse_cache() {
         CloseHandle(sf);
         return;
     }
-    const uint64_t val_hash = fnv1a_64(etag_ + "|" + last_modified_);
+    const uint64_t val_hash = compute_validator_hash_common(etag_, last_modified_);
 
-    DiskBitmapHeader hdr{};
     bool valid_existing = false;
+    bool had_prior_bmp = false;
     LARGE_INTEGER bf_sz{};
-    if (size_matches &&
-        GetFileSizeEx(bf, &bf_sz) &&
-        static_cast<uint64_t>(bf_sz.QuadPart) == sizeof(DiskBitmapHeader) + bitmap_bytes &&
-        read_handle_at(bf, 0, &hdr, sizeof(hdr))) {
-        if (std::memcmp(hdr.magic, "UFSHTTP1", 8) == 0 &&
-            hdr.total_size == total_size_ &&
-            hdr.block_size == block_size_ &&
-            hdr.validator_hash == val_hash &&
-            hdr.num_blocks == num_blocks) {
-            disk_bitmap_.resize(bitmap_bytes, 0);
-            if (bitmap_bytes == 0 ||
-                read_handle_at(bf, sizeof(DiskBitmapHeader), disk_bitmap_.data(),
-                               static_cast<DWORD>(bitmap_bytes))) {
-                valid_existing = true;
+    if (GetFileSizeEx(bf, &bf_sz) && static_cast<uint64_t>(bf_sz.QuadPart) >= sizeof(DiskBitmapHeaderV1)) {
+        had_prior_bmp = true;
+        uint8_t hdr_buf[sizeof(DiskBitmapHeaderV2)]{};
+        const DWORD to_read = static_cast<DWORD>(std::min<uint64_t>(
+            sizeof(DiskBitmapHeaderV2), static_cast<uint64_t>(bf_sz.QuadPart)));
+        uint64_t hdr_total = 0;
+        uint32_t hdr_blk = 0;
+        uint64_t hdr_vh = 0;
+        uint64_t hdr_nb = 0;
+        uint64_t hdr_fp = 0;
+        size_t hdr_sz = 0;
+        bool is_v2 = false;
+        if (size_matches &&
+            read_handle_at(bf, 0, hdr_buf, to_read) &&
+            parse_bitmap_header_bytes(hdr_buf, to_read, &hdr_total, &hdr_blk, &hdr_vh,
+                                      &hdr_nb, &hdr_fp, &hdr_sz, &is_v2) &&
+            static_cast<uint64_t>(bf_sz.QuadPart) == hdr_sz + bitmap_bytes &&
+            hdr_total == total_size_ &&
+            hdr_blk == block_size_ &&
+            hdr_vh == val_hash &&
+            hdr_nb == num_blocks) {
+            const bool fp_ok = (!is_v2 || content_fingerprint_ == 0 || hdr_fp == 0 ||
+                                hdr_fp == content_fingerprint_);
+            if (fp_ok) {
+                disk_bitmap_.resize(bitmap_bytes, 0);
+                if (bitmap_bytes == 0 ||
+                    read_handle_at(bf, hdr_sz, disk_bitmap_.data(), static_cast<DWORD>(bitmap_bytes))) {
+                    bitmap_header_size_ = hdr_sz;
+                    valid_existing = true;
+                }
             }
         }
     }
 
     if (!valid_existing) {
-        std::memcpy(hdr.magic, "UFSHTTP1", 8);
+        if (had_prior_bmp) {
+            remote_changed_detected_ = true;
+        }
+        if (existing_size > 0) {
+            punch_handle_zero_data(sf, 0, existing_size);
+        }
+        if (!size_matches) {
+            if (!SetFilePointerEx(sf, target_li, nullptr, FILE_BEGIN) || !SetEndOfFile(sf)) {
+                CloseHandle(bf);
+                CloseHandle(sf);
+                return;
+            }
+        }
+
+        DiskBitmapHeaderV2 hdr{};
+        std::memcpy(hdr.magic, "UFSHTTP2", 8);
         hdr.total_size = total_size_;
         hdr.block_size = block_size_;
         hdr.validator_hash = val_hash;
         hdr.num_blocks = num_blocks;
+        hdr.content_fingerprint = content_fingerprint_;
+        bitmap_header_size_ = sizeof(DiskBitmapHeaderV2);
         disk_bitmap_.assign(bitmap_bytes, 0);
 
         LARGE_INTEGER zero_li{};
@@ -906,7 +1656,7 @@ void HttpRangeBlockImagePort::init_l2_sparse_cache() {
         SetEndOfFile(bf);
         if (!write_handle_at(bf, 0, &hdr, sizeof(hdr)) ||
             (bitmap_bytes > 0 &&
-             !write_handle_at(bf, sizeof(DiskBitmapHeader), disk_bitmap_.data(),
+             !write_handle_at(bf, sizeof(hdr), disk_bitmap_.data(),
                               static_cast<DWORD>(bitmap_bytes)))) {
             disk_bitmap_.clear();
             CloseHandle(bf);
@@ -916,18 +1666,18 @@ void HttpRangeBlockImagePort::init_l2_sparse_cache() {
     }
 
     num_blocks_ = num_blocks;
-    cached_blocks_count_ = count_bitmap_bits(disk_bitmap_, num_blocks_);
+    cached_blocks_count_ = count_bitmap_bits_common(disk_bitmap_, num_blocks_);
     sparse_file_ = sf;
     bitmap_file_ = bf;
 }
 
-bool HttpRangeBlockImagePort::init_l2_offline_fallback() {
+bool HttpRangeBlockImagePort::init_l2_offline_fallback(bool verify_expected_validator) {
     uint64_t t_size = 0, c_blocks = 0, t_blocks = 0;
-    if (!inspect_l2_cache_completeness(opts_.sparse_cache_path, &t_size, &c_blocks, &t_blocks))
+    if (!inspect_l2_cache_completeness(resolved_cache_path_, &t_size, &c_blocks, &t_blocks))
         return false;
 
-    const std::wstring bmp_path = opts_.sparse_cache_path + L".bmp";
-    HANDLE sf = CreateFileW(opts_.sparse_cache_path.c_str(), GENERIC_READ,
+    const std::wstring bmp_path = resolved_cache_path_ + L".bmp";
+    HANDLE sf = CreateFileW(resolved_cache_path_.c_str(), GENERIC_READ,
                             FILE_SHARE_READ | FILE_SHARE_WRITE,
                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (sf == INVALID_HANDLE_VALUE)
@@ -940,22 +1690,63 @@ bool HttpRangeBlockImagePort::init_l2_offline_fallback() {
         return false;
     }
 
-    DiskBitmapHeader hdr{};
-    const size_t bitmap_bytes = static_cast<size_t>((t_blocks + 7ULL) / 8ULL);
-    std::vector<uint8_t> bm(bitmap_bytes, 0);
-    if (!read_handle_at(bf, 0, &hdr, sizeof(hdr)) ||
-        (bitmap_bytes > 0 &&
-         !read_handle_at(bf, sizeof(DiskBitmapHeader), bm.data(),
-                         static_cast<DWORD>(bitmap_bytes)))) {
+    LARGE_INTEGER bf_sz{};
+    if (!GetFileSizeEx(bf, &bf_sz) || static_cast<uint64_t>(bf_sz.QuadPart) < sizeof(DiskBitmapHeaderV1)) {
         CloseHandle(bf);
         CloseHandle(sf);
         return false;
     }
 
-    total_size_ = hdr.total_size;
-    block_size_ = hdr.block_size;
+    uint8_t hdr_buf[sizeof(DiskBitmapHeaderV2)]{};
+    const DWORD to_read = static_cast<DWORD>(std::min<uint64_t>(
+        sizeof(DiskBitmapHeaderV2), static_cast<uint64_t>(bf_sz.QuadPart)));
+    uint64_t hdr_total = 0;
+    uint32_t hdr_blk = 0;
+    uint64_t hdr_vh = 0;
+    uint64_t hdr_nb = 0;
+    uint64_t hdr_fp = 0;
+    size_t hdr_sz = 0;
+    if (!read_handle_at(bf, 0, hdr_buf, to_read) ||
+        !parse_bitmap_header_bytes(hdr_buf, to_read, &hdr_total, &hdr_blk, &hdr_vh,
+                                   &hdr_nb, &hdr_fp, &hdr_sz, nullptr)) {
+        CloseHandle(bf);
+        CloseHandle(sf);
+        return false;
+    }
+
+    if (verify_expected_validator) {
+        if (probe_has_explicit_length_ && total_size_ > 0 && hdr_total != total_size_) {
+            remote_changed_detected_ = true;
+            CloseHandle(bf);
+            CloseHandle(sf);
+            return false;
+        }
+        if (!etag_.empty() || !last_modified_.empty()) {
+            const uint64_t exp_vh = compute_validator_hash_common(etag_, last_modified_);
+            if (hdr_vh != exp_vh) {
+                remote_changed_detected_ = true;
+                CloseHandle(bf);
+                CloseHandle(sf);
+                return false;
+            }
+        }
+    }
+
+    const size_t bitmap_bytes = static_cast<size_t>((t_blocks + 7ULL) / 8ULL);
+    std::vector<uint8_t> bm(bitmap_bytes, 0);
+    if (bitmap_bytes > 0 &&
+        !read_handle_at(bf, hdr_sz, bm.data(), static_cast<DWORD>(bitmap_bytes))) {
+        CloseHandle(bf);
+        CloseHandle(sf);
+        return false;
+    }
+
+    total_size_ = hdr_total;
+    block_size_ = hdr_blk;
     num_blocks_ = t_blocks;
     cached_blocks_count_ = c_blocks;
+    content_fingerprint_ = hdr_fp;
+    bitmap_header_size_ = hdr_sz;
     disk_bitmap_ = std::move(bm);
     sparse_file_ = sf;
     bitmap_file_ = bf;
@@ -1015,28 +1806,55 @@ bool HttpRangeBlockImagePort::fetch_range_exact(uint64_t start,
         return false;
 
     const uint64_t end = start + expected_len - 1ULL;
-    const std::wstring hdr = sanitized_headers_w_ + L"Range: bytes=" +
-                             std::to_wstring(start) + L"-" + std::to_wstring(end) + L"\r\n";
+    std::wstring hdr = sanitized_headers_w_ + L"Range: bytes=" +
+                       std::to_wstring(start) + L"-" + std::to_wstring(end) + L"\r\n";
+    if (is_strong_etag(etag_)) {
+        std::wstring etag_w;
+        if (utf8_to_wide_strict(etag_, &etag_w))
+            hdr += L"If-Range: " + etag_w + L"\r\n";
+    }
 
     for (uint32_t attempt = 0; attempt <= max_retries_; ++attempt) {
         DWORD status = 0;
-        std::wstring cr, ra;
+        std::wstring cr, ra, r_etag, r_lm;
         bool has_ra = false;
         std::vector<uint8_t> body;
         const bool ok = perform_http_request(
             url_, L"GET", hdr, opts_,
-            &status, nullptr, nullptr, &cr, nullptr, nullptr, &ra, &has_ra, &body, 206);
+            &status, nullptr, nullptr, &cr, &r_etag, &r_lm, &ra, &has_ra, &body, 206);
 
         if (ok && status == 206 && body.size() == expected_len) {
             uint64_t cr_total = 0;
             if (!cr.empty() &&
-                (!parse_content_range_total(cr, start, end, &cr_total) || cr_total != total_size_))
+                (!parse_content_range_total(cr, start, end, &cr_total) || cr_total != total_size_)) {
+                std::lock_guard<std::mutex> lk(mu_);
+                remote_changed_detected_ = true;
+                last_error_ = "remote Content-Range mismatch during Range read";
                 return false;
+            }
+            const std::string got_etag = wide_to_utf8_ascii(r_etag);
+            const std::string got_lm = wide_to_utf8_ascii(r_lm);
+            if ((!etag_.empty() && !got_etag.empty() && got_etag != etag_) ||
+                (!last_modified_.empty() && !got_lm.empty() && got_lm != last_modified_)) {
+                std::lock_guard<std::mutex> lk(mu_);
+                remote_changed_detected_ = true;
+                last_error_ = "remote validator changed during Range read";
+                return false;
+            }
             *out = std::move(body);
             return true;
         }
-        if (ok && !is_retryable_status(status))
+        if (ok && (status == 200 || status == 412)) {
+            std::lock_guard<std::mutex> lk(mu_);
+            remote_changed_detected_ = true;
+            last_error_ = "remote object changed or rejected If-Range (HTTP " + std::to_string(status) + ")";
             return false;
+        }
+        if (ok && !is_retryable_status(status)) {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_error_ = "HTTP Range request failed with status " + std::to_string(status);
+            return false;
+        }
 
         if (attempt < max_retries_) {
             if (retries_used_out) ++(*retries_used_out);
@@ -1044,6 +1862,9 @@ bool HttpRangeBlockImagePort::fetch_range_exact(uint64_t start,
                 return false;
         }
     }
+    std::lock_guard<std::mutex> lk(mu_);
+    if (last_error_.empty())
+        last_error_ = "HTTP Range request exhausted retries";
     return false;
 }
 
@@ -1055,43 +1876,54 @@ bool HttpRangeBlockImagePort::ensure_block_loaded_sync(uint64_t block_idx, bool 
         std::min<uint64_t>(block_size_, total_size_ - block_start));
 
     std::shared_ptr<InFlightBlock> my_inflight;
-    std::shared_ptr<InFlightBlock> wait_inflight;
 
     {
         std::unique_lock<std::mutex> lk(mu_);
-        if (closing_) return false;
-        if (l1_map_.find(block_idx) != l1_map_.end())
-            return true;
+        for (;;) {
+            if (closing_) return false;
+            if (l1_map_.find(block_idx) != l1_map_.end())
+                return true;
 
-        if (sparse_file_ != nullptr) {
-            const size_t byte_i = static_cast<size_t>(block_idx >> 3);
-            const uint8_t bit_mask = static_cast<uint8_t>(1u << (block_idx & 7u));
-            if (byte_i < disk_bitmap_.size() && (disk_bitmap_[byte_i] & bit_mask) != 0) {
-                if (is_readahead) return true; // L2 已存在，预读无需拉网络
-                std::vector<uint8_t> buf(expected_len);
-                if (read_handle_at(static_cast<HANDLE>(sparse_file_), block_start,
-                                   buf.data(), static_cast<DWORD>(expected_len))) {
-                    insert_l1_locked(block_idx, std::move(buf));
-                    return true;
+            if (sparse_file_ != nullptr) {
+                const size_t byte_i = static_cast<size_t>(block_idx >> 3);
+                const uint8_t bit_mask = static_cast<uint8_t>(1u << (block_idx & 7u));
+                if (byte_i < disk_bitmap_.size() && (disk_bitmap_[byte_i] & bit_mask) != 0) {
+                    if (is_readahead) return true;
+                    std::vector<uint8_t> buf(expected_len);
+                    if (read_handle_at(static_cast<HANDLE>(sparse_file_), block_start,
+                                       buf.data(), static_cast<DWORD>(expected_len))) {
+                        insert_l1_locked(block_idx, std::move(buf));
+                        return true;
+                    }
                 }
             }
-        }
 
-        if (offline_mode_)
-            return false;
+            if (offline_mode_)
+                return false;
 
-        auto inf_it = in_flight_.find(block_idx);
-        if (inf_it != in_flight_.end()) {
-            wait_inflight = inf_it->second;
-            in_flight_cv_.wait(lk, [&]() { return closing_ || wait_inflight->done; });
-            return !closing_ && wait_inflight->ok;
-        }
+            auto inf_it = in_flight_.find(block_idx);
+            if (inf_it != in_flight_.end()) {
+                auto wait_inf = inf_it->second;
+                in_flight_cv_.wait(lk, [&]() { return closing_ || wait_inf->done; });
+                if (closing_ || !wait_inf->ok) return false;
+                continue;
+            }
 
-        my_inflight = std::make_shared<InFlightBlock>();
-        in_flight_[block_idx] = my_inflight;
-        const uint32_t cur = ++active_http_requests_;
-        if (cur > stats_.peak_concurrent_requests) {
-            stats_.peak_concurrent_requests = cur;
+            if (active_http_requests_ >= max_concurrent_) {
+                in_flight_cv_.wait(lk, [&]() {
+                    return closing_ || active_http_requests_ < max_concurrent_ ||
+                           in_flight_.find(block_idx) != in_flight_.end();
+                });
+                continue;
+            }
+
+            my_inflight = std::make_shared<InFlightBlock>();
+            in_flight_[block_idx] = my_inflight;
+            const uint32_t cur = ++active_http_requests_;
+            if (cur > stats_.peak_concurrent_requests) {
+                stats_.peak_concurrent_requests = cur;
+            }
+            break;
         }
     }
 
@@ -1126,7 +1958,7 @@ bool HttpRangeBlockImagePort::ensure_block_loaded_sync(uint64_t block_idx, bool 
                         ++cached_blocks_count_;
                     }
                     write_handle_at(static_cast<HANDLE>(bitmap_file_),
-                                    sizeof(DiskBitmapHeader) + byte_i,
+                                    bitmap_header_size_ + byte_i,
                                     &disk_bitmap_[byte_i], 1);
                 }
             }
@@ -1195,7 +2027,15 @@ bool HttpRangeBlockImagePort::read_block(uint64_t block_idx,
                 auto wait_inf = inf_it->second;
                 in_flight_cv_.wait(lk, [&]() { return closing_ || wait_inf->done; });
                 if (closing_ || !wait_inf->ok) return false;
-                continue; // 唤醒后直接从 L1 读取并计入 cache_hits
+                continue;
+            }
+
+            if (active_http_requests_ >= max_concurrent_) {
+                in_flight_cv_.wait(lk, [&]() {
+                    return closing_ || active_http_requests_ < max_concurrent_ ||
+                           in_flight_.find(block_idx) != in_flight_.end();
+                });
+                continue;
             }
 
             my_inflight = std::make_shared<InFlightBlock>();
@@ -1236,7 +2076,7 @@ bool HttpRangeBlockImagePort::read_block(uint64_t block_idx,
                         ++cached_blocks_count_;
                     }
                     write_handle_at(static_cast<HANDLE>(bitmap_file_),
-                                    sizeof(DiskBitmapHeader) + byte_i,
+                                    bitmap_header_size_ + byte_i,
                                     &disk_bitmap_[byte_i], 1);
                 }
             }
@@ -1425,6 +2265,12 @@ HttpRangeStats HttpRangeBlockImagePort::stats() const {
     copy.offline_mode = offline_mode_;
     copy.l2_complete = (sparse_file_ != nullptr && num_blocks_ > 0 &&
                         cached_blocks_count_ == num_blocks_);
+    copy.range_supported = range_supported_;
+    copy.remote_changed_detected = remote_changed_detected_;
+    copy.full_download_used = full_download_used_;
+    copy.slow_network_detected = slow_network_detected_;
+    copy.probe_rtt_ms = probe_rtt_ms_;
+    copy.effective_block_size = block_size_;
     return copy;
 }
 
@@ -1598,12 +2444,18 @@ bool download_http_url_to_file(const std::wstring &url,
     return false;
 }
 
-#else // POSIX / Linux (FA15.11：libcurl.so 动态加载优先 + 纯 MIT BSD Socket HTTP/1.1 回退 + POSIX 稀疏 L2 缓存)
+#else // POSIX / Linux (FA15.11 + v0.3.5: libcurl.so 动态加载 + BSD Socket 回退 + 三档/稀疏缓存)
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#if defined(__linux__) && defined(__has_include)
+#if __has_include(<linux/falloc.h>)
+#include <linux/falloc.h>
+#endif
+#endif
 #include <netdb.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -1791,32 +2643,26 @@ bool parse_http_url_posix(const std::string &url,
     return true;
 }
 
-bool parse_content_range_total(const std::string &val, uint64_t *total_out) {
-    const size_t slash = val.find('/');
-    if (slash == std::string::npos) return false;
-    const std::string tot_str = trim_ascii(val.substr(slash + 1));
-    if (tot_str == "*") return false;
-    return parse_u64_strict(tot_str, total_out);
-}
-
-#pragma pack(push, 1)
-struct DiskBitmapHeader {
-    char magic[8];
-    uint64_t total_size;
-    uint32_t block_size;
-    uint64_t validator_hash;
-    uint64_t num_blocks;
-};
-#pragma pack(pop)
-static_assert(sizeof(DiskBitmapHeader) == 36, "DiskBitmapHeader size");
-
-uint64_t fnv1a_64(const std::string &s) noexcept {
-    uint64_t h = 14695981039346656037ULL;
-    for (unsigned char c : s) {
-        h ^= c;
-        h *= 1099511628211ULL;
+bool parse_content_range_total(const std::string &val,
+                               uint64_t expected_start,
+                               uint64_t expected_end,
+                               uint64_t *total_out) noexcept {
+    const std::string s = to_lower_ascii(val);
+    const size_t pos = s.find("bytes ");
+    if (pos == std::string::npos) return false;
+    const size_t dash = s.find('-', pos + 6);
+    const size_t slash = s.find('/', pos + 6);
+    if (dash == std::string::npos || slash == std::string::npos || slash < dash) return false;
+    uint64_t got_start = 0, got_end = 0, got_total = 0;
+    if (!parse_u64_strict(trim_ascii(s.substr(pos + 6, dash - (pos + 6))), &got_start) ||
+        !parse_u64_strict(trim_ascii(s.substr(dash + 1, slash - (dash + 1))), &got_end) ||
+        !parse_u64_strict(trim_ascii(s.substr(slash + 1)), &got_total)) {
+        return false;
     }
-    return h;
+    if (got_start != expected_start || got_end != expected_end || got_total == 0)
+        return false;
+    *total_out = got_total;
+    return true;
 }
 
 bool pread_exact_fd(int fd, void *buf, size_t len, uint64_t off) noexcept {
@@ -1847,6 +2693,120 @@ bool pwrite_exact_fd(int fd, const void *buf, size_t len, uint64_t off) noexcept
         done += static_cast<size_t>(n);
     }
     return true;
+}
+
+bool write_all_fd(int fd, const uint8_t *src, size_t len) noexcept {
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t n = ::write(fd, src + done, len - done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        done += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool punch_fd_hole_posix(int fd, uint64_t offset, uint64_t length) noexcept {
+    if (fd < 0 || length == 0) return false;
+    if (offset > static_cast<uint64_t>((std::numeric_limits<off_t>::max)()) ||
+        length > static_cast<uint64_t>((std::numeric_limits<off_t>::max)()) - offset) {
+        return false;
+    }
+#if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
+    return ::fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                       static_cast<off_t>(offset), static_cast<off_t>(length)) == 0;
+#else
+    (void)fd;
+    (void)offset;
+    (void)length;
+    return false;
+#endif
+}
+
+bool ensure_directory_recursive_posix(const std::string &dir) {
+    if (dir.empty()) return false;
+    std::string normalized = dir;
+    while (normalized.size() > 1 && normalized.back() == '/')
+        normalized.pop_back();
+    struct stat st{};
+    if (::stat(normalized.c_str(), &st) == 0)
+        return S_ISDIR(st.st_mode);
+
+    size_t pos = (normalized.front() == '/') ? 1 : 0;
+    while (pos <= normalized.size()) {
+        const size_t next = normalized.find('/', pos);
+        const std::string sub = (next == std::string::npos) ? normalized : normalized.substr(0, next);
+        if (!sub.empty()) {
+            if (::mkdir(sub.c_str(), 0755) != 0 && errno != EEXIST)
+                return false;
+        }
+        if (next == std::string::npos) break;
+        pos = next + 1;
+    }
+    return ::stat(normalized.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+std::string parent_directory_posix(const std::string &path) {
+    const size_t sep = path.rfind('/');
+    if (sep == std::string::npos) return {};
+    if (sep == 0) return "/";
+    return path.substr(0, sep);
+}
+
+std::wstring build_cache_file_in_dir_posix(const std::wstring &dir,
+                                           const std::wstring &url,
+                                           const char *ext) {
+    std::string dir_u8 = wstring_to_utf8_posix(dir);
+    if (!dir_u8.empty() && dir_u8.back() != '/')
+        dir_u8.push_back('/');
+    const uint64_t h = fnv1a_64_common(wstring_to_utf8_posix(url));
+    const std::string full = dir_u8 + "plyhttp_" + hex_u64_common(h) + (ext ? ext : ".img");
+    return utf8_to_wstring_posix(full);
+}
+
+bool read_env_str_prefer(const char *primary, const char *secondary, std::string *out) {
+    if (primary) {
+        if (const char *v = std::getenv(primary); v && *v) {
+            *out = v;
+            return true;
+        }
+    }
+    if (secondary) {
+        if (const char *v = std::getenv(secondary); v && *v) {
+            *out = v;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool read_env_u32_posix(const char *name, uint32_t *out) {
+    const char *v = name ? std::getenv(name) : nullptr;
+    if (!v || !*v) return false;
+    uint64_t parsed = 0;
+    if (!parse_u64_strict(trim_ascii(v), &parsed) || parsed > 0xFFFFFFFFULL) return false;
+    *out = static_cast<uint32_t>(parsed);
+    return true;
+}
+
+bool read_env_u32_prefer_posix(const char *primary, const char *secondary, uint32_t *out) {
+    if (primary && read_env_u32_posix(primary, out)) return true;
+    if (secondary && read_env_u32_posix(secondary, out)) return true;
+    return false;
+}
+
+bool read_env_u64_posix(const char *name, uint64_t *out) {
+    const char *v = name ? std::getenv(name) : nullptr;
+    if (!v || !*v) return false;
+    return parse_u64_strict(trim_ascii(v), out);
+}
+
+bool parse_env_bool_posix(const std::string &val) noexcept {
+    const std::string low = to_lower_ascii(trim_ascii(val));
+    return low == "1" || low == "true" || low == "yes" || low == "on";
 }
 
 struct CurlApi {
@@ -1896,6 +2856,12 @@ struct CurlApi {
 
 struct HttpResponsePosix {
     long status = 0;
+    long header_status = 0;
+    long required_status_for_body = 0;
+    bool aborted_status_mismatch = false;
+    int stream_fd = -1;
+    uint64_t stream_written = 0;
+    bool stream_write_failed = false;
     size_t max_body_bytes = kMaxHttpResponseBodyBytes;
     std::vector<uint8_t> body;
     std::string content_range;
@@ -1909,9 +2875,28 @@ struct HttpResponsePosix {
 size_t curl_write_cb(void *ptr, size_t size, size_t nmemb, void *userdata) {
     auto *resp = static_cast<HttpResponsePosix *>(userdata);
     if (!resp) return 0;
-    const size_t cap = resp->max_body_bytes;
-    if (size != 0 && nmemb > cap / size) return 0;
+    if (resp->required_status_for_body != 0 &&
+        resp->header_status != 0 &&
+        resp->header_status != resp->required_status_for_body) {
+        resp->aborted_status_mismatch = true;
+        return 0;
+    }
+    if (size != 0 && nmemb > (std::numeric_limits<size_t>::max)() / size) return 0;
     const size_t n = size * nmemb;
+    if (resp->stream_fd >= 0) {
+        if (n > kMaxHttpDownloadFileBytes ||
+            resp->stream_written > kMaxHttpDownloadFileBytes - n) {
+            resp->stream_write_failed = true;
+            return 0;
+        }
+        if (n > 0 && !write_all_fd(resp->stream_fd, static_cast<const uint8_t *>(ptr), n)) {
+            resp->stream_write_failed = true;
+            return 0;
+        }
+        resp->stream_written += n;
+        return n;
+    }
+    const size_t cap = resp->max_body_bytes;
     if (n > cap || resp->body.size() > cap - n) return 0;
     const auto *p = static_cast<const uint8_t *>(ptr);
     resp->body.insert(resp->body.end(), p, p + n);
@@ -1931,11 +2916,27 @@ void record_header_line(const std::string &line, HttpResponsePosix *resp) {
     else if (k == "retry-after") resp->retry_after = v;
 }
 
+bool parse_http_status_line(const std::string &line, long *status_out) noexcept {
+    if (line.rfind("HTTP/", 0) != 0) return false;
+    const size_t sp = line.find(' ');
+    if (sp == std::string::npos) return false;
+    size_t i = sp + 1;
+    while (i < line.size() && line[i] == ' ') ++i;
+    size_t code_end = i;
+    while (code_end < line.size() && line[code_end] >= '0' && line[code_end] <= '9') ++code_end;
+    uint64_t st = 0;
+    if (code_end == i || !parse_u64_strict(line.substr(i, code_end - i), &st)) return false;
+    if (status_out) *status_out = static_cast<long>(st);
+    return true;
+}
+
 size_t curl_header_cb(char *buffer, size_t size, size_t nitems, void *userdata) {
     const size_t n = size * nitems;
     auto *resp = static_cast<HttpResponsePosix *>(userdata);
     std::string line(buffer, n);
     if (line.rfind("HTTP/", 0) == 0) {
+        resp->header_status = 0;
+        parse_http_status_line(line, &resp->header_status);
         resp->content_range.clear();
         resp->content_length.clear();
         resp->accept_ranges.clear();
@@ -1951,6 +2952,7 @@ size_t curl_header_cb(char *buffer, size_t size, size_t nitems, void *userdata) 
 bool perform_posix_socket_http(const std::string &url,
                                bool is_head,
                                const std::string &range_hdr,
+                               const std::string &if_range_hdr,
                                const HttpRangeOptions &opts,
                                HttpResponsePosix *resp) {
     bool https = false;
@@ -1989,6 +2991,7 @@ bool perform_posix_socket_http(const std::string &url,
                       "Host: " + host + ":" + port_s + "\r\n" +
                       "Connection: close\r\n";
     if (!range_hdr.empty()) req += "Range: " + range_hdr + "\r\n";
+    if (!if_range_hdr.empty()) req += "If-Range: " + if_range_hdr + "\r\n";
     for (const auto &kv : sanitize_headers(opts.custom_headers)) {
         req += kv.first + ": " + kv.second + "\r\n";
     }
@@ -2005,62 +3008,121 @@ bool perform_posix_socket_http(const std::string &url,
     }
 
     std::string raw;
-    char buf[16384];
+    bool headers_parsed = false;
+    bool early_abort = false;
+    char buf[32768];
     for (;;) {
         const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
         if (n < 0) {
+            if (errno == EINTR) continue;
             ::close(fd);
             return false;
         }
         if (n == 0) break;
-        raw.append(buf, static_cast<size_t>(n));
-        const size_t cap = is_head ? size_t(1u << 20)
-                                   : std::max<size_t>(resp->max_body_bytes, size_t(1u << 20));
-        if (raw.size() > cap) {
-            ::close(fd);
-            return false;
+
+        if (!headers_parsed) {
+            raw.append(buf, static_cast<size_t>(n));
+            const size_t hdr_end = raw.find("\r\n\r\n");
+            if (hdr_end == std::string::npos) {
+                if (raw.size() > size_t(1u << 20)) {
+                    ::close(fd);
+                    return false;
+                }
+                continue;
+            }
+            headers_parsed = true;
+            const std::string hdr_block = raw.substr(0, hdr_end);
+            size_t line_start = 0;
+            bool first_line = true;
+            while (line_start < hdr_block.size()) {
+                size_t le = hdr_block.find("\r\n", line_start);
+                if (le == std::string::npos) le = hdr_block.size();
+                const std::string line = hdr_block.substr(line_start, le - line_start);
+                line_start = le + 2;
+                if (first_line) {
+                    first_line = false;
+                    if (!parse_http_status_line(line, &resp->status)) {
+                        ::close(fd);
+                        return false;
+                    }
+                    resp->header_status = resp->status;
+                } else {
+                    record_header_line(line, resp);
+                }
+            }
+            if (is_head) {
+                early_abort = true;
+                break;
+            }
+            if (resp->required_status_for_body != 0 &&
+                resp->status != resp->required_status_for_body) {
+                resp->aborted_status_mismatch = true;
+                early_abort = true;
+                break;
+            }
+            const size_t body_off = hdr_end + 4;
+            const size_t initial_len = raw.size() - body_off;
+            if (resp->stream_fd >= 0) {
+                if (initial_len > kMaxHttpDownloadFileBytes ||
+                    (initial_len > 0 &&
+                     !write_all_fd(resp->stream_fd,
+                                   reinterpret_cast<const uint8_t *>(raw.data() + body_off),
+                                   initial_len))) {
+                    resp->stream_write_failed = true;
+                    ::close(fd);
+                    return false;
+                }
+                resp->stream_written += initial_len;
+                raw.clear();
+            } else {
+                if (initial_len > resp->max_body_bytes) {
+                    ::close(fd);
+                    return false;
+                }
+                resp->body.assign(raw.begin() + body_off, raw.end());
+                raw.clear();
+            }
+        } else {
+            const size_t un = static_cast<size_t>(n);
+            if (resp->stream_fd >= 0) {
+                if (un > kMaxHttpDownloadFileBytes ||
+                    resp->stream_written > kMaxHttpDownloadFileBytes - un ||
+                    !write_all_fd(resp->stream_fd, reinterpret_cast<const uint8_t *>(buf), un)) {
+                    resp->stream_write_failed = true;
+                    ::close(fd);
+                    return false;
+                }
+                resp->stream_written += un;
+            } else {
+                if (un > resp->max_body_bytes || resp->body.size() > resp->max_body_bytes - un) {
+                    ::close(fd);
+                    return false;
+                }
+                resp->body.insert(resp->body.end(),
+                                  reinterpret_cast<const uint8_t *>(buf),
+                                  reinterpret_cast<const uint8_t *>(buf) + un);
+            }
         }
     }
     ::close(fd);
-
-    const size_t hdr_end = raw.find("\r\n\r\n");
-    if (hdr_end == std::string::npos) return false;
-    const std::string hdr_block = raw.substr(0, hdr_end);
-    size_t line_start = 0;
-    bool first_line = true;
-    while (line_start < hdr_block.size()) {
-        size_t le = hdr_block.find("\r\n", line_start);
-        if (le == std::string::npos) le = hdr_block.size();
-        const std::string line = hdr_block.substr(line_start, le - line_start);
-        line_start = le + 2;
-        if (first_line) {
-            first_line = false;
-            const size_t sp = line.find(' ');
-            if (sp == std::string::npos) return false;
-            uint64_t st = 0;
-            size_t code_end = sp + 1;
-            while (code_end < line.size() && line[code_end] >= '0' && line[code_end] <= '9') ++code_end;
-            if (!parse_u64_strict(line.substr(sp + 1, code_end - (sp + 1)), &st)) return false;
-            resp->status = static_cast<long>(st);
-        } else {
-            record_header_line(line, resp);
-        }
-    }
-    if (!is_head) {
-        const size_t body_off = hdr_end + 4;
-        resp->body.assign(raw.begin() + body_off, raw.end());
-    }
-    return true;
+    (void)early_abort;
+    return headers_parsed;
 }
 
 bool perform_http_posix(const std::string &url,
                         bool is_head,
                         const std::string &range_hdr,
+                        const std::string &if_range_hdr,
                         const HttpRangeOptions &opts,
                         HttpResponsePosix *resp) {
     const size_t cap = (resp->max_body_bytes > 0) ? resp->max_body_bytes : kMaxHttpResponseBodyBytes;
+    const long req_status = resp->required_status_for_body;
+    const int sfd = resp->stream_fd;
     *resp = HttpResponsePosix{};
     resp->max_body_bytes = cap;
+    resp->required_status_for_body = req_status;
+    resp->stream_fd = sfd;
+
     const auto &curl = CurlApi::get();
     if (curl.loaded) {
         void *c = curl.easy_init();
@@ -2114,20 +3176,25 @@ bool perform_http_posix(const std::string &url,
             const std::string hline = kv.first + ": " + kv.second;
             slist = curl.slist_append(slist, hline.c_str());
         }
+        if (!if_range_hdr.empty() && !contains_crlf(if_range_hdr)) {
+            const std::string hline = "If-Range: " + if_range_hdr;
+            slist = curl.slist_append(slist, hline.c_str());
+        }
         if (slist) curl.easy_setopt(c, kCurloptHttpheader, slist);
 
         const int rc = curl.easy_perform(c);
         long code = 0;
-        if (rc == 0) curl.easy_getinfo(c, kCurlinfoResponseCode, &code);
+        curl.easy_getinfo(c, kCurlinfoResponseCode, &code);
         if (slist) curl.slist_free_all(slist);
         curl.easy_cleanup(c);
-        if (rc == 0 && code > 0) {
+        if (resp->stream_write_failed) return false;
+        if ((rc == 0 || resp->aborted_status_mismatch) && code > 0) {
             resp->status = code;
             return true;
         }
         return false;
     }
-    return perform_posix_socket_http(url, is_head, range_hdr, opts, resp);
+    return perform_posix_socket_http(url, is_head, range_hdr, if_range_hdr, opts, resp);
 }
 
 int fd_from_ptr(void *p) noexcept {
@@ -2147,43 +3214,173 @@ bool is_http_url(const std::wstring &path) noexcept {
     return u.rfind("http://", 0) == 0 || u.rfind("https://", 0) == 0;
 }
 
+std::wstring HttpRangeBlockImagePort::default_cache_directory() {
+    std::string base;
+    if (const char *xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) {
+        base = xdg;
+    } else if (const char *home = std::getenv("HOME"); home && *home) {
+        base = std::string(home) + "/.cache";
+    } else if (const char *tmp = std::getenv("TMPDIR"); tmp && *tmp) {
+        base = tmp;
+    } else {
+        base = "/tmp";
+    }
+    while (base.size() > 1 && base.back() == '/')
+        base.pop_back();
+    return utf8_to_wstring_posix(base + "/plyfs/http_cache");
+}
+
+bool HttpRangeBlockImagePort::punch_sparse_hole(const std::wstring &path,
+                                                uint64_t offset,
+                                                uint64_t length) {
+    if (path.empty() || length == 0) return false;
+    const std::string p = wstring_to_utf8_posix(path);
+    const int fd = ::open(p.c_str(), O_RDWR);
+    if (fd < 0) return false;
+    const bool ok = punch_fd_hole_posix(fd, offset, length);
+    ::close(fd);
+    return ok;
+}
+
+uint64_t HttpRangeBlockImagePort::evict_cache_dir_to_budget(const std::wstring &cache_dir,
+                                                            uint64_t max_bytes,
+                                                            const std::wstring &keep_path) {
+    if (cache_dir.empty() || max_bytes == 0) return 0;
+    std::string dir_u8 = wstring_to_utf8_posix(cache_dir);
+    while (dir_u8.size() > 1 && dir_u8.back() == '/')
+        dir_u8.pop_back();
+    DIR *d = ::opendir(dir_u8.c_str());
+    if (!d) return 0;
+
+    struct FileRec {
+        std::string full_path;
+        uint64_t size = 0;
+        int64_t mtime_ns = 0;
+        bool is_bmp = false;
+    };
+    std::vector<FileRec> all_files;
+    uint64_t total_bytes = 0;
+
+    struct dirent *ent = nullptr;
+    while ((ent = ::readdir(d)) != nullptr) {
+        const std::string name(ent->d_name);
+        if (name == "." || name == "..") continue;
+        const std::string full = (dir_u8 == "/") ? ("/" + name) : (dir_u8 + "/" + name);
+        struct stat st{};
+        if (::stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        const uint64_t sz = static_cast<uint64_t>(st.st_size);
+        int64_t mt_ns = static_cast<int64_t>(st.st_mtime) * 1000000000LL;
+#ifdef st_mtime
+        mt_ns += static_cast<int64_t>(st.st_mtim.tv_nsec);
+#endif
+        const bool is_bmp = name.size() > 4 && name.compare(name.size() - 4, 4, ".bmp") == 0;
+        all_files.push_back({full, sz, mt_ns, is_bmp});
+        total_bytes += sz;
+    }
+    ::closedir(d);
+
+    if (total_bytes <= max_bytes) return 0;
+
+    const std::string keep_u8 = wstring_to_utf8_posix(keep_path);
+    const std::string keep_bmp = keep_u8.empty() ? std::string{} : (keep_u8 + ".bmp");
+    std::unordered_map<std::string, uint64_t> bmp_sizes;
+    for (const auto &f : all_files) {
+        if (f.is_bmp) bmp_sizes[f.full_path] = f.size;
+    }
+
+    std::vector<FileRec> candidates;
+    candidates.reserve(all_files.size());
+    for (const auto &f : all_files) {
+        if (f.is_bmp) continue;
+        if (!keep_u8.empty() && f.full_path == keep_u8) continue;
+        candidates.push_back(f);
+    }
+
+    std::sort(candidates.begin(), candidates.end(), [](const FileRec &a, const FileRec &b) {
+        if (a.mtime_ns != b.mtime_ns) return a.mtime_ns < b.mtime_ns;
+        return a.full_path < b.full_path;
+    });
+
+    uint64_t freed_bytes = 0;
+    for (const auto &c : candidates) {
+        if (total_bytes <= max_bytes) break;
+        if (::unlink(c.full_path.c_str()) == 0) {
+            freed_bytes += c.size;
+            total_bytes = (total_bytes > c.size) ? (total_bytes - c.size) : 0;
+            const std::string bmp = c.full_path + ".bmp";
+            if (::unlink(bmp.c_str()) == 0) {
+                auto it = bmp_sizes.find(bmp);
+                if (it != bmp_sizes.end()) {
+                    freed_bytes += it->second;
+                    total_bytes = (total_bytes > it->second) ? (total_bytes - it->second) : 0;
+                }
+            }
+        }
+    }
+
+    if (total_bytes > max_bytes) {
+        for (const auto &f : all_files) {
+            if (!f.is_bmp) continue;
+            if (!keep_bmp.empty() && f.full_path == keep_bmp) continue;
+            if (total_bytes <= max_bytes) break;
+            if (::unlink(f.full_path.c_str()) == 0) {
+                freed_bytes += f.size;
+                total_bytes = (total_bytes > f.size) ? (total_bytes - f.size) : 0;
+            }
+        }
+    }
+    return freed_bytes;
+}
+
 HttpRangeOptions HttpRangeBlockImagePort::default_options_from_env() {
     HttpRangeOptions opts;
-    auto read_u32 = [](const char *name, uint32_t *out) -> bool {
-        const char *v = std::getenv(name);
-        if (!v || !*v) return false;
-        uint64_t parsed = 0;
-        if (!parse_u64_strict(v, &parsed) || parsed > 0xFFFFFFFFULL) return false;
-        *out = static_cast<uint32_t>(parsed);
-        return true;
-    };
     uint32_t uval = 0;
-    if (read_u32("UNIONFS_HTTP_MAX_CONCURRENCY", &uval))
+    if (read_env_u32_prefer_posix("PLYFS_HTTP_MAX_CONCURRENCY", "UNIONFS_HTTP_MAX_CONCURRENCY", &uval))
         opts.max_concurrent_requests = std::clamp<uint32_t>(uval, 1u, 16u);
-    if (read_u32("UNIONFS_HTTP_READAHEAD_BLOCKS", &uval))
+    if (read_env_u32_prefer_posix("PLYFS_HTTP_READAHEAD_BLOCKS", "UNIONFS_HTTP_READAHEAD_BLOCKS", &uval))
         opts.readahead_blocks = std::clamp<uint32_t>(uval, 0u, 64u);
-    if (read_u32("UNIONFS_HTTP_MAX_RETRIES", &uval))
+    if (read_env_u32_prefer_posix("PLYFS_HTTP_MAX_RETRIES", "UNIONFS_HTTP_MAX_RETRIES", &uval))
         opts.max_retries = std::clamp<uint32_t>(uval, 0u, 10u);
 
-    if (const char *p = std::getenv("UNIONFS_HTTP_PROXY")) opts.proxy_url = utf8_to_wstring_posix(p);
-    else if (const char *hp = std::getenv("HTTPS_PROXY")) opts.proxy_url = utf8_to_wstring_posix(hp);
-    else if (const char *lp = std::getenv("HTTP_PROXY")) opts.proxy_url = utf8_to_wstring_posix(lp);
-
-    if (const char *pb = std::getenv("UNIONFS_HTTP_PROXY_BYPASS")) opts.proxy_bypass = utf8_to_wstring_posix(pb);
-    if (const char *oc = std::getenv("UNIONFS_HTTP_OFFLINE_CACHE")) {
-        const std::string low = to_lower_ascii(oc);
-        opts.allow_offline_cache_fallback = (low == "1" || low == "true" || low == "yes");
+    std::string val;
+    if (read_env_str_prefer("PLYFS_HTTP_PROXY", "UNIONFS_HTTP_PROXY", &val) ||
+        read_env_str_prefer("HTTPS_PROXY", "HTTP_PROXY", &val)) {
+        opts.proxy_url = utf8_to_wstring_posix(val);
     }
-    if (const char *bt = std::getenv("UNIONFS_HTTP_BEARER_TOKEN")) {
-        if (*bt) opts.custom_headers.emplace_back("Authorization", std::string("Bearer ") + bt);
+    if (read_env_str_prefer("PLYFS_HTTP_PROXY_BYPASS", "UNIONFS_HTTP_PROXY_BYPASS", &val))
+        opts.proxy_bypass = utf8_to_wstring_posix(val);
+    if (read_env_str_prefer("PLYFS_HTTP_OFFLINE_CACHE", "UNIONFS_HTTP_OFFLINE_CACHE", &val))
+        opts.allow_offline_cache_fallback = parse_env_bool_posix(val);
+    if (read_env_str_prefer("PLYFS_HTTP_CACHE_MODE", nullptr, &val)) {
+        HttpCacheMode m = opts.cache_mode;
+        if (parse_cache_mode(val, &m)) opts.cache_mode = m;
     }
-    if (const char *hs = std::getenv("UNIONFS_HTTP_HEADERS")) {
-        const std::string hdrs(hs);
+    if (read_env_str_prefer("PLYFS_HTTP_CACHE_FILE", nullptr, &val))
+        opts.sparse_cache_path = utf8_to_wstring_posix(val);
+    if (read_env_str_prefer("PLYFS_HTTP_CACHE_DIR", nullptr, &val))
+        opts.cache_dir = utf8_to_wstring_posix(val);
+    uint64_t u64val = 0;
+    if (read_env_u64_posix("PLYFS_HTTP_CACHE_BUDGET_BYTES", &u64val))
+        opts.cache_budget_bytes = u64val;
+    if (read_env_str_prefer("PLYFS_HTTP_FALLBACK_DOWNLOAD", nullptr, &val))
+        opts.fallback_download = parse_env_bool_posix(val);
+    if (read_env_str_prefer("PLYFS_HTTP_FALLBACK_ON_SLOW", nullptr, &val))
+        opts.fallback_on_slow_network = parse_env_bool_posix(val);
+    if (read_env_str_prefer("PLYFS_HTTP_ADAPTIVE_BLOCK", nullptr, &val))
+        opts.adaptive_block_size = parse_env_bool_posix(val);
+    if (read_env_str_prefer("PLYFS_HTTP_VERIFY_FINGERPRINT", nullptr, &val))
+        opts.verify_fingerprint = parse_env_bool_posix(val);
+    if (read_env_u32_posix("PLYFS_HTTP_SLOW_RTT_MS", &uval))
+        opts.slow_rtt_warn_ms = uval;
+    if (read_env_str_prefer("PLYFS_HTTP_BEARER_TOKEN", "UNIONFS_HTTP_BEARER_TOKEN", &val)) {
+        opts.custom_headers.emplace_back("Authorization", "Bearer " + val);
+    }
+    if (read_env_str_prefer("PLYFS_HTTP_HEADERS", "UNIONFS_HTTP_HEADERS", &val)) {
         size_t pos = 0;
-        while (pos < hdrs.size()) {
-            size_t next = hdrs.find(';', pos);
-            if (next == std::string::npos) next = hdrs.size();
-            const std::string item = hdrs.substr(pos, next - pos);
+        while (pos < val.size()) {
+            size_t next = val.find(';', pos);
+            if (next == std::string::npos) next = val.size();
+            const std::string item = val.substr(pos, next - pos);
             const size_t colon = item.find(':');
             if (colon != std::string::npos && colon > 0) {
                 std::string k = trim_ascii(item.substr(0, colon));
@@ -2216,30 +3413,31 @@ bool HttpRangeBlockImagePort::inspect_l2_cache_completeness(
         return false;
     }
 
-    DiskBitmapHeader hdr{};
     struct stat sst{}, bst{};
     bool complete = false;
     if (::fstat(sf, &sst) == 0 && ::fstat(bf, &bst) == 0 &&
-        static_cast<uint64_t>(bst.st_size) >= sizeof(DiskBitmapHeader) &&
-        pread_exact_fd(bf, &hdr, sizeof(hdr), 0) &&
-        std::memcmp(hdr.magic, "UFSHTTP1", 8) == 0 &&
-        hdr.block_size >= 4096u && hdr.block_size <= (4u << 20) &&
-        static_cast<uint64_t>(sst.st_size) == hdr.total_size) {
-        uint64_t exp_blocks = 0;
-        size_t bm_bytes = 0;
-        if (compute_http_block_bitmap_layout(hdr.total_size, hdr.block_size, &exp_blocks, &bm_bytes) &&
-            hdr.num_blocks == exp_blocks && exp_blocks > 0 &&
-            static_cast<uint64_t>(bst.st_size) == sizeof(DiskBitmapHeader) + bm_bytes) {
-            std::vector<uint8_t> bm(bm_bytes, 0);
-            if (bm_bytes == 0 || pread_exact_fd(bf, bm.data(), bm.size(), sizeof(DiskBitmapHeader))) {
-                uint64_t cached = 0;
-                for (uint64_t b = 0; b < exp_blocks; ++b) {
-                    if ((bm[b / 8u] & (1u << (b % 8u))) != 0) ++cached;
+        static_cast<uint64_t>(bst.st_size) >= sizeof(DiskBitmapHeaderV1)) {
+        const size_t to_read = static_cast<size_t>(
+            std::min<uint64_t>(sizeof(DiskBitmapHeaderV2), static_cast<uint64_t>(bst.st_size)));
+        uint8_t hdr_buf[sizeof(DiskBitmapHeaderV2)]{};
+        uint64_t hdr_total = 0, hdr_vh = 0, exp_blocks = 0, hdr_fp = 0;
+        uint32_t hdr_blk = 0;
+        size_t hdr_sz = 0;
+        if (pread_exact_fd(bf, hdr_buf, to_read, 0) &&
+            parse_bitmap_header_bytes(hdr_buf, to_read, &hdr_total, &hdr_blk, &hdr_vh,
+                                      &exp_blocks, &hdr_fp, &hdr_sz, nullptr) &&
+            static_cast<uint64_t>(sst.st_size) == hdr_total) {
+            size_t bm_bytes = 0;
+            if (compute_http_block_bitmap_layout(hdr_total, hdr_blk, &exp_blocks, &bm_bytes) &&
+                static_cast<uint64_t>(bst.st_size) == hdr_sz + bm_bytes) {
+                std::vector<uint8_t> bm(bm_bytes, 0);
+                if (bm_bytes == 0 || pread_exact_fd(bf, bm.data(), bm.size(), hdr_sz)) {
+                    const uint64_t cached = count_bitmap_bits_common(bm, exp_blocks);
+                    if (total_size_out) *total_size_out = hdr_total;
+                    if (cached_blocks_out) *cached_blocks_out = cached;
+                    if (total_blocks_out) *total_blocks_out = exp_blocks;
+                    complete = (cached == exp_blocks);
                 }
-                if (total_size_out) *total_size_out = hdr.total_size;
-                if (cached_blocks_out) *cached_blocks_out = cached;
-                if (total_blocks_out) *total_blocks_out = exp_blocks;
-                complete = (cached == exp_blocks);
             }
         }
     }
@@ -2256,11 +3454,89 @@ HttpRangeBlockImagePort::HttpRangeBlockImagePort(const std::wstring &url,
     readahead_blocks_ = std::clamp<uint32_t>(opts_.readahead_blocks, 0u, 64u);
     max_retries_ = std::clamp<uint32_t>(opts_.max_retries, 0u, 10u);
 
-    if (!is_http_url(url_)) return;
-    if (probe_remote()) {
+    if (!is_http_url(url_)) {
+        last_error_ = "invalid http/https url";
+        return;
+    }
+
+    if (opts_.cache_mode == HttpCacheMode::None) {
+        resolved_cache_path_.clear();
+        opts_.sparse_cache_path.clear();
+        opts_.memory_cache_bytes = 0;
+        readahead_blocks_ = 0;
+    } else if (opts_.cache_mode == HttpCacheMode::Full) {
+        if (!opts_.sparse_cache_path.empty()) {
+            resolved_cache_path_ = opts_.sparse_cache_path;
+        } else {
+            const std::wstring dir = opts_.cache_dir.empty() ? default_cache_directory() : opts_.cache_dir;
+            resolved_cache_path_ = build_cache_file_in_dir_posix(dir, url_, ".full");
+        }
+    } else {
+        if (!opts_.sparse_cache_path.empty()) {
+            resolved_cache_path_ = opts_.sparse_cache_path;
+        } else if (!opts_.cache_dir.empty()) {
+            resolved_cache_path_ = build_cache_file_in_dir_posix(opts_.cache_dir, url_, ".img");
+        }
+    }
+
+    const bool probe_ok = probe_remote();
+    if (opts_.slow_rtt_warn_ms > 0 && probe_rtt_ms_ >= opts_.slow_rtt_warn_ms) {
+        slow_network_detected_ = true;
+    }
+
+    if (opts_.cache_mode == HttpCacheMode::Full) {
+        if ((probe_ok || probe_server_responded_) && try_full_download_or_reuse()) {
+            open_ = true;
+            return;
+        }
+        if (opts_.allow_offline_cache_fallback && init_l2_offline_fallback(false)) {
+            offline_mode_ = true;
+            open_ = true;
+        }
+        return;
+    }
+
+    if (probe_ok) {
+        if (opts_.adaptive_block_size) {
+            block_size_ = resolve_adaptive_block_size(opts_.block_size, probe_rtt_ms_, true);
+        }
+        uint64_t blocks = 0;
+        if (!compute_http_block_bitmap_layout(total_size_, block_size_, &blocks, nullptr)) {
+            total_size_ = 0;
+            last_error_ = "remote image size exceeds supported bitmap layout";
+            return;
+        }
+        num_blocks_ = blocks;
+        if (slow_network_detected_ && opts_.fallback_on_slow_network) {
+            if (resolved_cache_path_.empty()) {
+                const std::wstring dir = opts_.cache_dir.empty() ? default_cache_directory() : opts_.cache_dir;
+                resolved_cache_path_ = build_cache_file_in_dir_posix(dir, url_, ".full");
+            }
+            if (try_full_download_or_reuse()) {
+                open_ = true;
+                return;
+            }
+        }
+        if (!resolved_cache_path_.empty() && opts_.verify_fingerprint && total_size_ > 0) {
+            compute_remote_fingerprint(&content_fingerprint_);
+        }
         init_l2_sparse_cache();
         open_ = true;
-    } else if (opts_.allow_offline_cache_fallback && init_l2_offline_fallback()) {
+        return;
+    }
+
+    if (!range_supported_ && opts_.fallback_download && probe_server_responded_) {
+        if (resolved_cache_path_.empty()) {
+            const std::wstring dir = opts_.cache_dir.empty() ? default_cache_directory() : opts_.cache_dir;
+            resolved_cache_path_ = build_cache_file_in_dir_posix(dir, url_, ".full");
+        }
+        if (try_full_download_or_reuse()) {
+            open_ = true;
+            return;
+        }
+    }
+
+    if (opts_.allow_offline_cache_fallback && init_l2_offline_fallback(false)) {
         offline_mode_ = true;
         open_ = true;
     }
@@ -2279,6 +3555,7 @@ void HttpRangeBlockImagePort::stop_prefetch_workers() {
         prefetch_queued_set_.clear();
     }
     prefetch_cv_.notify_all();
+    in_flight_cv_.notify_all();
     for (auto &th : prefetch_workers_) {
         if (th.joinable()) th.join();
     }
@@ -2286,63 +3563,258 @@ void HttpRangeBlockImagePort::stop_prefetch_workers() {
 }
 
 bool HttpRangeBlockImagePort::probe_remote() {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto finish = [&](bool ok) -> bool {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        probe_rtt_ms_ = static_cast<uint32_t>(std::max<int64_t>(0, ms));
+        return ok;
+    };
+
     const std::string url_u8 = wstring_to_utf8_posix(url_);
     for (uint32_t attempt = 0; attempt <= max_retries_; ++attempt) {
-        if (attempt > 0) stats_.retry_attempts++;
         HttpResponsePosix r;
-        if (perform_http_posix(url_u8, true, "", opts_, &r)) {
-            if (r.status == 200 || r.status == 206) {
-                uint64_t sz = 0;
-                uint64_t blocks = 0;
-                if (parse_u64_strict(r.content_length, &sz) &&
-                    compute_http_block_bitmap_layout(sz, block_size_, &blocks, nullptr)) {
-                    const std::string ar = to_lower_ascii(r.accept_ranges);
-                    if (ar != "none") {
-                        // 验证服务器真正支持 bytes=0-0 Range
-                        HttpResponsePosix rp;
-                        if (perform_http_posix(url_u8, false, "bytes=0-0", opts_, &rp) &&
-                            rp.status == 206 && rp.body.size() == 1u) {
-                            total_size_ = sz;
-                            etag_ = r.etag;
-                            last_modified_ = r.last_modified;
-                            num_blocks_ = blocks;
-                            return true;
-                        }
-                    }
-                }
-            } else if (is_retryable_status(r.status) && attempt < max_retries_) {
-                sleep_retry_backoff(compute_retry_delay_ms(opts_, attempt, r.retry_after, !r.retry_after.empty()));
-                continue;
+        const bool head_ok = perform_http_posix(url_u8, true, "", "", opts_, &r);
+        if (head_ok) probe_server_responded_ = true;
+
+        if (head_ok && r.status == 200) {
+            etag_ = r.etag;
+            last_modified_ = r.last_modified;
+            uint64_t sz = 0;
+            const std::string ar = to_lower_ascii(r.accept_ranges);
+            const bool valid_cl = parse_u64_strict(trim_ascii(r.content_length), &sz) &&
+                                  sz > 0 && sz <= kMaxHttpRemoteImageBytes;
+            if (valid_cl) {
+                total_size_ = sz;
+                probe_has_explicit_length_ = true;
             }
-        }
-        // Fallback: GET bytes=0-0 directly
-        HttpResponsePosix r0;
-        if (perform_http_posix(url_u8, false, "bytes=0-0", opts_, &r0)) {
-            if (r0.status == 206 && r0.body.size() == 1u) {
-                uint64_t tot = 0;
-                uint64_t blocks = 0;
-                if (parse_content_range_total(r0.content_range, &tot) &&
-                    compute_http_block_bitmap_layout(tot, block_size_, &blocks, nullptr)) {
-                    total_size_ = tot;
-                    etag_ = r0.etag;
-                    last_modified_ = r0.last_modified;
-                    num_blocks_ = blocks;
-                    return true;
-                }
-            } else if (is_retryable_status(r0.status) && attempt < max_retries_) {
-                sleep_retry_backoff(compute_retry_delay_ms(opts_, attempt, r0.retry_after, !r0.retry_after.empty()));
-                continue;
+            if (ar.find("none") != std::string::npos) {
+                range_supported_ = false;
+                if (opts_.cache_mode == HttpCacheMode::Full) return finish(false);
+            } else if (ar.find("bytes") != std::string::npos && valid_cl) {
+                range_supported_ = true;
+                return finish(true);
             }
+            break;
         }
-        return false;
+        if (head_ok && !is_retryable_status(r.status)) {
+            if (r.status == 405 || r.status == 501) break;
+            last_error_ = "HTTP HEAD probe failed with status " + std::to_string(r.status);
+            return finish(false);
+        }
+        if (attempt < max_retries_) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                ++stats_.retry_attempts;
+            }
+            if (!sleep_retry_backoff(compute_retry_delay_ms(opts_, attempt, r.retry_after, !r.retry_after.empty()))) {
+                last_error_ = "HTTP probe aborted while closing";
+                return finish(false);
+            }
+        } else if (!head_ok) {
+            last_error_ = "HTTP connection failed during HEAD probe";
+            return finish(false);
+        }
     }
-    return false;
+
+    for (uint32_t attempt = 0; attempt <= max_retries_; ++attempt) {
+        HttpResponsePosix r0;
+        r0.required_status_for_body = 206;
+        const bool ok = perform_http_posix(url_u8, false, "bytes=0-0", "", opts_, &r0);
+        if (ok) probe_server_responded_ = true;
+        if (ok && r0.status == 206 && r0.body.size() == 1u) {
+            uint64_t tot = 0;
+            if (!parse_content_range_total(r0.content_range, 0, 0, &tot) ||
+                tot > kMaxHttpRemoteImageBytes) {
+                last_error_ = "invalid Content-Range header in 206 probe";
+                return finish(false);
+            }
+            total_size_ = tot;
+            probe_has_explicit_length_ = true;
+            range_supported_ = true;
+            if (etag_.empty() && !r0.etag.empty()) etag_ = r0.etag;
+            if (last_modified_.empty() && !r0.last_modified.empty()) last_modified_ = r0.last_modified;
+            return finish(true);
+        }
+        if (ok && r0.status == 200) {
+            range_supported_ = false;
+            if (total_size_ == 0 && !r0.content_length.empty()) {
+                uint64_t sz = 0;
+                if (parse_u64_strict(trim_ascii(r0.content_length), &sz) &&
+                    sz > 0 && sz <= kMaxHttpRemoteImageBytes) {
+                    total_size_ = sz;
+                    probe_has_explicit_length_ = true;
+                }
+            }
+            if (etag_.empty() && !r0.etag.empty()) etag_ = r0.etag;
+            if (last_modified_.empty() && !r0.last_modified.empty()) last_modified_ = r0.last_modified;
+            last_error_ = "HTTP server does not support Range requests (returned HTTP 200); pass --fallback-download or --http-cache full";
+            return finish(false);
+        }
+        if (ok && !is_retryable_status(r0.status)) {
+            last_error_ = "HTTP Range probe failed with status " + std::to_string(r0.status);
+            return finish(false);
+        }
+        if (attempt < max_retries_) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                ++stats_.retry_attempts;
+            }
+            if (!sleep_retry_backoff(compute_retry_delay_ms(opts_, attempt, r0.retry_after, !r0.retry_after.empty()))) {
+                last_error_ = "HTTP Range probe aborted while closing";
+                return finish(false);
+            }
+        }
+    }
+    if (last_error_.empty())
+        last_error_ = "HTTP Range probe failed";
+    return finish(false);
 }
 
 bool HttpRangeBlockImagePort::sleep_retry_backoff(uint32_t delay_ms) {
-    if (delay_ms == 0) return true;
+    if (delay_ms == 0) return !closing_;
     ::poll(nullptr, 0, static_cast<int>(delay_ms));
     return !closing_;
+}
+
+bool HttpRangeBlockImagePort::compute_remote_fingerprint(uint64_t *fp_out) {
+    if (fp_out) *fp_out = 0;
+    if (total_size_ == 0 || !range_supported_) return false;
+
+    const size_t head_len = static_cast<size_t>(
+        std::min<uint64_t>(kHttpFingerprintEdgeBytes, total_size_));
+    std::vector<uint8_t> head;
+    if (!fetch_range_exact(0, head_len, &head, nullptr))
+        return false;
+
+    std::vector<uint8_t> tail;
+    if (total_size_ > head_len) {
+        const size_t tail_len = static_cast<size_t>(
+            std::min<uint64_t>(kHttpFingerprintEdgeBytes, total_size_ - head_len));
+        const uint64_t tail_off = total_size_ - tail_len;
+        if (!fetch_range_exact(tail_off, tail_len, &tail, nullptr))
+            return false;
+    }
+
+    const uint64_t fp = compute_head_tail_fingerprint(
+        total_size_, head.data(), head.size(), tail.data(), tail.size());
+    if (fp_out) *fp_out = fp;
+    return true;
+}
+
+bool HttpRangeBlockImagePort::try_full_download_or_reuse() {
+    if (resolved_cache_path_.empty()) {
+        const std::wstring dir = opts_.cache_dir.empty() ? default_cache_directory() : opts_.cache_dir;
+        resolved_cache_path_ = build_cache_file_in_dir_posix(dir, url_, ".full");
+    }
+    const std::string sp = wstring_to_utf8_posix(resolved_cache_path_);
+    const std::string pdir = parent_directory_posix(sp);
+    if (!pdir.empty() && !ensure_directory_recursive_posix(pdir)) {
+        last_error_ = "failed to create http cache directory";
+        return false;
+    }
+    if (opts_.cache_budget_bytes > 0 && !pdir.empty()) {
+        evict_cache_dir_to_budget(utf8_to_wstring_posix(pdir), opts_.cache_budget_bytes, resolved_cache_path_);
+    }
+
+    if (init_l2_offline_fallback(true)) {
+        full_download_used_ = true;
+        return true;
+    }
+
+    close_l2_sparse_cache();
+    uint64_t written = 0;
+    std::string dl_etag;
+    int dl_status = 0;
+    if (!download_http_url_to_file(url_, resolved_cache_path_, &written, &dl_etag, &dl_status, &opts_) ||
+        written == 0) {
+        last_error_ = "full HTTP download failed (status=" + std::to_string(dl_status) + ")";
+        return false;
+    }
+
+    if (etag_.empty() && !dl_etag.empty()) etag_ = std::move(dl_etag);
+    total_size_ = written;
+    block_size_ = resolve_adaptive_block_size(opts_.block_size, probe_rtt_ms_, opts_.adaptive_block_size);
+
+    uint64_t n_blocks = 0;
+    size_t bm_bytes = 0;
+    if (!compute_http_block_bitmap_layout(total_size_, block_size_, &n_blocks, &bm_bytes) || n_blocks == 0) {
+        last_error_ = "downloaded image exceeds supported bitmap layout";
+        return false;
+    }
+    num_blocks_ = n_blocks;
+    content_fingerprint_ = 0;
+    {
+        const int sf_rd = ::open(sp.c_str(), O_RDONLY);
+        if (sf_rd >= 0) {
+            const size_t hl = static_cast<size_t>(std::min<uint64_t>(kHttpFingerprintEdgeBytes, total_size_));
+            std::vector<uint8_t> head(hl);
+            std::vector<uint8_t> tail;
+            const bool h_ok = (hl == 0) || pread_exact_fd(sf_rd, head.data(), hl, 0);
+            if (h_ok && total_size_ > hl) {
+                const size_t tl = static_cast<size_t>(
+                    std::min<uint64_t>(kHttpFingerprintEdgeBytes, total_size_ - hl));
+                tail.resize(tl);
+                if (!pread_exact_fd(sf_rd, tail.data(), tl, total_size_ - tl))
+                    tail.clear();
+            }
+            if (h_ok) {
+                content_fingerprint_ = compute_head_tail_fingerprint(
+                    total_size_, head.data(), head.size(), tail.data(), tail.size());
+            }
+            ::close(sf_rd);
+        }
+    }
+
+    const std::string bp = sp + ".bmp";
+    const int bf_w = ::open(bp.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    if (bf_w < 0) {
+        last_error_ = "failed to write full download bitmap";
+        return false;
+    }
+
+    DiskBitmapHeaderV2 hdr{};
+    std::memcpy(hdr.magic, "UFSHTTP2", 8);
+    hdr.total_size = total_size_;
+    hdr.block_size = block_size_;
+    hdr.validator_hash = compute_validator_hash_common(etag_, last_modified_);
+    hdr.num_blocks = num_blocks_;
+    hdr.content_fingerprint = content_fingerprint_;
+
+    std::vector<uint8_t> bm(bm_bytes, 0xFFu);
+    const uint32_t rem = static_cast<uint32_t>(num_blocks_ % 8ULL);
+    if (rem > 0 && !bm.empty())
+        bm.back() = static_cast<uint8_t>((1u << rem) - 1u);
+
+    const bool hdr_ok = pwrite_exact_fd(bf_w, &hdr, sizeof(hdr), 0) &&
+                        (bm_bytes == 0 || pwrite_exact_fd(bf_w, bm.data(), bm_bytes, sizeof(hdr)));
+    ::close(bf_w);
+    if (!hdr_ok) {
+        last_error_ = "failed to persist full download bitmap";
+        return false;
+    }
+
+    if (opts_.cache_budget_bytes > 0 && !pdir.empty()) {
+        evict_cache_dir_to_budget(utf8_to_wstring_posix(pdir), opts_.cache_budget_bytes, resolved_cache_path_);
+    }
+
+    const int sf = ::open(sp.c_str(), O_RDONLY);
+    const int bf = ::open(bp.c_str(), O_RDONLY);
+    if (sf < 0 || bf < 0) {
+        if (sf >= 0) ::close(sf);
+        if (bf >= 0) ::close(bf);
+        last_error_ = "failed to reopen full download cache handles";
+        return false;
+    }
+
+    bitmap_header_size_ = sizeof(DiskBitmapHeaderV2);
+    disk_bitmap_ = std::move(bm);
+    cached_blocks_count_ = num_blocks_;
+    sparse_file_ = ptr_from_fd(sf);
+    bitmap_file_ = ptr_from_fd(bf);
+    stats_.network_bytes_downloaded += written;
+    full_download_used_ = true;
+    return true;
 }
 
 bool HttpRangeBlockImagePort::fetch_range_exact(uint64_t start,
@@ -2354,48 +3826,84 @@ bool HttpRangeBlockImagePort::fetch_range_exact(uint64_t start,
         out->clear();
         return true;
     }
-    if (expected_len > kMaxHttpResponseBodyBytes)
+    if (expected_len > kMaxHttpResponseBodyBytes || offline_mode_)
         return false;
+
     const std::string url_u8 = wstring_to_utf8_posix(url_);
-    const std::string rhdr = "bytes=" + std::to_string(start) + "-" +
-                             std::to_string(start + expected_len - 1ULL);
+    const uint64_t end = start + expected_len - 1ULL;
+    const std::string rhdr = "bytes=" + std::to_string(start) + "-" + std::to_string(end);
+    const std::string if_range = is_strong_etag(etag_) ? etag_ : std::string{};
+
     for (uint32_t attempt = 0; attempt <= max_retries_; ++attempt) {
         if (attempt > 0 && retries_used_out) (*retries_used_out)++;
         HttpResponsePosix r;
-        if (!perform_http_posix(url_u8, false, rhdr, opts_, &r)) {
+        r.required_status_for_body = 206;
+        if (!perform_http_posix(url_u8, false, rhdr, if_range, opts_, &r)) {
             if (attempt < max_retries_) {
-                sleep_retry_backoff(compute_retry_delay_ms(opts_, attempt, "", false));
+                if (!sleep_retry_backoff(compute_retry_delay_ms(opts_, attempt, "", false)))
+                    return false;
                 continue;
             }
-            return false;
+            break;
         }
         if (r.status == 206 && r.body.size() == expected_len) {
             uint64_t cr_total = 0;
             if (!r.content_range.empty() &&
-                (!parse_content_range_total(r.content_range, &cr_total) || cr_total != total_size_)) {
+                (!parse_content_range_total(r.content_range, start, end, &cr_total) || cr_total != total_size_)) {
+                std::lock_guard<std::mutex> lk(mu_);
+                remote_changed_detected_ = true;
+                last_error_ = "remote Content-Range mismatch during Range read";
+                return false;
+            }
+            if ((!etag_.empty() && !r.etag.empty() && r.etag != etag_) ||
+                (!last_modified_.empty() && !r.last_modified.empty() && r.last_modified != last_modified_)) {
+                std::lock_guard<std::mutex> lk(mu_);
+                remote_changed_detected_ = true;
+                last_error_ = "remote validator changed during Range read";
                 return false;
             }
             *out = std::move(r.body);
             return true;
         }
+        if (r.status == 200 || r.status == 412) {
+            std::lock_guard<std::mutex> lk(mu_);
+            remote_changed_detected_ = true;
+            last_error_ = "remote object changed or rejected If-Range (HTTP " + std::to_string(r.status) + ")";
+            return false;
+        }
         if (is_retryable_status(r.status) && attempt < max_retries_) {
-            sleep_retry_backoff(compute_retry_delay_ms(opts_, attempt, r.retry_after, !r.retry_after.empty()));
+            if (!sleep_retry_backoff(compute_retry_delay_ms(opts_, attempt, r.retry_after, !r.retry_after.empty())))
+                return false;
             continue;
         }
+        std::lock_guard<std::mutex> lk(mu_);
+        last_error_ = "HTTP Range request failed with status " + std::to_string(r.status);
         return false;
     }
+    std::lock_guard<std::mutex> lk(mu_);
+    if (last_error_.empty())
+        last_error_ = "HTTP Range request exhausted retries";
     return false;
 }
 
 void HttpRangeBlockImagePort::init_l2_sparse_cache() {
-    if (opts_.sparse_cache_path.empty() || total_size_ == 0) return;
+    if (resolved_cache_path_.empty() || total_size_ == 0) return;
     uint64_t blocks = 0;
     size_t bm_bytes = 0;
     if (!compute_http_block_bitmap_layout(total_size_, block_size_, &blocks, &bm_bytes) ||
         blocks != num_blocks_) return;
-    const std::string sp = wstring_to_utf8_posix(opts_.sparse_cache_path);
+
+    const std::string sp = wstring_to_utf8_posix(resolved_cache_path_);
+    const std::string pdir = parent_directory_posix(sp);
+    if (!pdir.empty()) {
+        ensure_directory_recursive_posix(pdir);
+        if (opts_.cache_budget_bytes > 0) {
+            evict_cache_dir_to_budget(utf8_to_wstring_posix(pdir), opts_.cache_budget_bytes, resolved_cache_path_);
+        }
+    }
+
     const std::string bp = sp + ".bmp";
-    const uint64_t vhash = fnv1a_64(etag_ + "|" + last_modified_ + "|" + std::to_string(total_size_));
+    const uint64_t vhash = compute_validator_hash_common(etag_, last_modified_);
 
     const int sf = ::open(sp.c_str(), O_CREAT | O_RDWR, 0600);
     if (sf < 0) return;
@@ -2405,51 +3913,85 @@ void HttpRangeBlockImagePort::init_l2_sparse_cache() {
         return;
     }
 
-    DiskBitmapHeader hdr{};
     struct stat sst{}, bst{};
-    bool valid_existing =
-        (::fstat(sf, &sst) == 0 && ::fstat(bf, &bst) == 0 &&
-         static_cast<uint64_t>(sst.st_size) == total_size_ &&
-         static_cast<uint64_t>(bst.st_size) == sizeof(DiskBitmapHeader) + bm_bytes &&
-         pread_exact_fd(bf, &hdr, sizeof(hdr), 0) &&
-         std::memcmp(hdr.magic, "UFSHTTP1", 8) == 0 &&
-         hdr.total_size == total_size_ && hdr.block_size == block_size_ &&
-         hdr.validator_hash == vhash && hdr.num_blocks == num_blocks_);
+    const bool have_sf_st = (::fstat(sf, &sst) == 0);
+    const uint64_t existing_sf_size = have_sf_st ? static_cast<uint64_t>(sst.st_size) : 0ULL;
+    const bool size_matches = have_sf_st && existing_sf_size == total_size_;
 
-    disk_bitmap_.assign(bm_bytes, 0);
-    if (valid_existing && bm_bytes > 0 && pread_exact_fd(bf, disk_bitmap_.data(), bm_bytes, sizeof(DiskBitmapHeader))) {
-        uint64_t cnt = 0;
-        for (uint64_t b = 0; b < num_blocks_; ++b) {
-            if ((disk_bitmap_[b / 8u] & (1u << (b % 8u))) != 0) ++cnt;
+    bool valid_existing = false;
+    bool had_prior_bmp = false;
+    if (::fstat(bf, &bst) == 0 && static_cast<uint64_t>(bst.st_size) >= sizeof(DiskBitmapHeaderV1)) {
+        had_prior_bmp = true;
+        uint8_t hdr_buf[sizeof(DiskBitmapHeaderV2)]{};
+        const size_t to_read = static_cast<size_t>(
+            std::min<uint64_t>(sizeof(DiskBitmapHeaderV2), static_cast<uint64_t>(bst.st_size)));
+        uint64_t hdr_total = 0, hdr_vh = 0, hdr_nb = 0, hdr_fp = 0;
+        uint32_t hdr_blk = 0;
+        size_t hdr_sz = 0;
+        bool is_v2 = false;
+        if (size_matches &&
+            pread_exact_fd(bf, hdr_buf, to_read, 0) &&
+            parse_bitmap_header_bytes(hdr_buf, to_read, &hdr_total, &hdr_blk, &hdr_vh,
+                                      &hdr_nb, &hdr_fp, &hdr_sz, &is_v2) &&
+            static_cast<uint64_t>(bst.st_size) == hdr_sz + bm_bytes &&
+            hdr_total == total_size_ && hdr_blk == block_size_ &&
+            hdr_vh == vhash && hdr_nb == num_blocks_) {
+            const bool fp_ok = (!is_v2 || content_fingerprint_ == 0 || hdr_fp == 0 ||
+                                hdr_fp == content_fingerprint_);
+            if (fp_ok) {
+                disk_bitmap_.assign(bm_bytes, 0);
+                if (bm_bytes == 0 || pread_exact_fd(bf, disk_bitmap_.data(), bm_bytes, hdr_sz)) {
+                    bitmap_header_size_ = hdr_sz;
+                    valid_existing = true;
+                }
+            }
         }
-        cached_blocks_count_ = cnt;
+    }
+
+    if (valid_existing) {
+        cached_blocks_count_ = count_bitmap_bits_common(disk_bitmap_, num_blocks_);
     } else {
+        if (had_prior_bmp) {
+            remote_changed_detected_ = true;
+        }
+        if (existing_sf_size > 0) {
+            punch_fd_hole_posix(sf, 0, existing_sf_size);
+        }
         if (::ftruncate(sf, static_cast<off_t>(total_size_)) != 0 ||
-            ::ftruncate(bf, static_cast<off_t>(sizeof(DiskBitmapHeader) + bm_bytes)) != 0) {
+            ::ftruncate(bf, static_cast<off_t>(sizeof(DiskBitmapHeaderV2) + bm_bytes)) != 0) {
             ::close(bf);
             ::close(sf);
             disk_bitmap_.clear();
             return;
         }
-        std::memcpy(hdr.magic, "UFSHTTP1", 8);
+        DiskBitmapHeaderV2 hdr{};
+        std::memcpy(hdr.magic, "UFSHTTP2", 8);
         hdr.total_size = total_size_;
         hdr.block_size = block_size_;
         hdr.validator_hash = vhash;
         hdr.num_blocks = num_blocks_;
-        pwrite_exact_fd(bf, &hdr, sizeof(hdr), 0);
-        if (bm_bytes > 0) pwrite_exact_fd(bf, disk_bitmap_.data(), bm_bytes, sizeof(DiskBitmapHeader));
+        hdr.content_fingerprint = content_fingerprint_;
+        bitmap_header_size_ = sizeof(DiskBitmapHeaderV2);
+        disk_bitmap_.assign(bm_bytes, 0);
+        if (!pwrite_exact_fd(bf, &hdr, sizeof(hdr), 0) ||
+            (bm_bytes > 0 && !pwrite_exact_fd(bf, disk_bitmap_.data(), bm_bytes, sizeof(hdr)))) {
+            ::close(bf);
+            ::close(sf);
+            disk_bitmap_.clear();
+            return;
+        }
         cached_blocks_count_ = 0;
     }
     sparse_file_ = ptr_from_fd(sf);
     bitmap_file_ = ptr_from_fd(bf);
 }
 
-bool HttpRangeBlockImagePort::init_l2_offline_fallback() {
+bool HttpRangeBlockImagePort::init_l2_offline_fallback(bool verify_expected_validator) {
     uint64_t tot = 0, cached = 0, blocks = 0;
-    if (!inspect_l2_cache_completeness(opts_.sparse_cache_path, &tot, &cached, &blocks) || tot == 0) {
+    if (!inspect_l2_cache_completeness(resolved_cache_path_, &tot, &cached, &blocks) || tot == 0) {
         return false;
     }
-    const std::string sp = wstring_to_utf8_posix(opts_.sparse_cache_path);
+    const std::string sp = wstring_to_utf8_posix(resolved_cache_path_);
     const std::string bp = sp + ".bmp";
     const int sf = ::open(sp.c_str(), O_RDONLY);
     const int bf = ::open(bp.c_str(), O_RDONLY);
@@ -2458,19 +4000,57 @@ bool HttpRangeBlockImagePort::init_l2_offline_fallback() {
         if (bf >= 0) ::close(bf);
         return false;
     }
-    DiskBitmapHeader hdr{};
-    if (!pread_exact_fd(bf, &hdr, sizeof(hdr), 0)) {
+    struct stat bst{};
+    if (::fstat(bf, &bst) != 0 || static_cast<uint64_t>(bst.st_size) < sizeof(DiskBitmapHeaderV1)) {
         ::close(sf);
         ::close(bf);
         return false;
     }
+    const size_t to_read = static_cast<size_t>(
+        std::min<uint64_t>(sizeof(DiskBitmapHeaderV2), static_cast<uint64_t>(bst.st_size)));
+    uint8_t hdr_buf[sizeof(DiskBitmapHeaderV2)]{};
+    uint64_t hdr_total = 0, hdr_vh = 0, hdr_nb = 0, hdr_fp = 0;
+    uint32_t hdr_blk = 0;
+    size_t hdr_sz = 0;
+    if (!pread_exact_fd(bf, hdr_buf, to_read, 0) ||
+        !parse_bitmap_header_bytes(hdr_buf, to_read, &hdr_total, &hdr_blk, &hdr_vh,
+                                   &hdr_nb, &hdr_fp, &hdr_sz, nullptr)) {
+        ::close(sf);
+        ::close(bf);
+        return false;
+    }
+    if (verify_expected_validator) {
+        if (probe_has_explicit_length_ && total_size_ > 0 && hdr_total != total_size_) {
+            remote_changed_detected_ = true;
+            ::close(sf);
+            ::close(bf);
+            return false;
+        }
+        if (!etag_.empty() || !last_modified_.empty()) {
+            const uint64_t exp_vh = compute_validator_hash_common(etag_, last_modified_);
+            if (hdr_vh != exp_vh) {
+                remote_changed_detected_ = true;
+                ::close(sf);
+                ::close(bf);
+                return false;
+            }
+        }
+    }
+
     const size_t bm_bytes = static_cast<size_t>((blocks + 7ULL) / 8ULL);
     disk_bitmap_.assign(bm_bytes, 0);
-    if (bm_bytes > 0) pread_exact_fd(bf, disk_bitmap_.data(), bm_bytes, sizeof(DiskBitmapHeader));
-    total_size_ = hdr.total_size;
-    block_size_ = hdr.block_size;
-    num_blocks_ = hdr.num_blocks;
+    if (bm_bytes > 0 && !pread_exact_fd(bf, disk_bitmap_.data(), bm_bytes, hdr_sz)) {
+        ::close(sf);
+        ::close(bf);
+        disk_bitmap_.clear();
+        return false;
+    }
+    total_size_ = hdr_total;
+    block_size_ = hdr_blk;
+    num_blocks_ = hdr_nb;
     cached_blocks_count_ = cached;
+    content_fingerprint_ = hdr_fp;
+    bitmap_header_size_ = hdr_sz;
     sparse_file_ = ptr_from_fd(sf);
     bitmap_file_ = ptr_from_fd(bf);
     return true;
@@ -2551,47 +4131,50 @@ bool HttpRangeBlockImagePort::ensure_block_loaded_sync(uint64_t block_idx, bool 
     const size_t blk_len = static_cast<size_t>(std::min<uint64_t>(block_size_, total_size_ - start));
 
     std::shared_ptr<InFlightBlock> inflight;
-    bool creator = false;
     {
         std::unique_lock<std::mutex> lk(mu_);
-        auto l1 = l1_map_.find(block_idx);
-        if (l1 != l1_map_.end()) {
-            l1_lru_.splice(l1_lru_.begin(), l1_lru_, l1->second);
-            return true;
-        }
-        if (sparse_file_ && (block_idx / 8u) < disk_bitmap_.size() &&
-            (disk_bitmap_[block_idx / 8u] & (1u << (block_idx % 8u))) != 0) {
-            std::vector<uint8_t> disk_data(blk_len);
-            if (pread_exact_fd(fd_from_ptr(sparse_file_), disk_data.data(), blk_len, start)) {
-                insert_l1_locked(block_idx, std::move(disk_data));
+        for (;;) {
+            if (closing_) return false;
+            auto l1 = l1_map_.find(block_idx);
+            if (l1 != l1_map_.end()) {
+                l1_lru_.splice(l1_lru_.begin(), l1_lru_, l1->second);
                 return true;
             }
-        }
-        if (offline_mode_) return false;
-
-        auto inf = in_flight_.find(block_idx);
-        if (inf != in_flight_.end()) {
-            inflight = inf->second;
-        } else {
-            inflight = std::make_shared<InFlightBlock>();
-            in_flight_.emplace(block_idx, inflight);
-            creator = true;
-            while (active_http_requests_ >= max_concurrent_ && !closing_) {
-                in_flight_cv_.wait(lk);
-            }
-            if (!closing_) {
-                ++active_http_requests_;
-                if (active_http_requests_ > stats_.peak_concurrent_requests) {
-                    stats_.peak_concurrent_requests = active_http_requests_;
+            if (sparse_file_ && (block_idx / 8u) < disk_bitmap_.size() &&
+                (disk_bitmap_[block_idx / 8u] & (1u << (block_idx % 8u))) != 0) {
+                if (is_readahead) return true;
+                std::vector<uint8_t> disk_data(blk_len);
+                if (pread_exact_fd(fd_from_ptr(sparse_file_), disk_data.data(), blk_len, start)) {
+                    insert_l1_locked(block_idx, std::move(disk_data));
+                    return true;
                 }
             }
-        }
-    }
+            if (offline_mode_) return false;
 
-    if (!creator) {
-        std::unique_lock<std::mutex> lk(mu_);
-        in_flight_cv_.wait(lk, [&]() { return inflight->done || closing_; });
-        return inflight->ok;
+            auto inf = in_flight_.find(block_idx);
+            if (inf != in_flight_.end()) {
+                auto wait_inf = inf->second;
+                in_flight_cv_.wait(lk, [&]() { return wait_inf->done || closing_; });
+                if (closing_ || !wait_inf->ok) return false;
+                continue;
+            }
+
+            if (active_http_requests_ >= max_concurrent_) {
+                in_flight_cv_.wait(lk, [&]() {
+                    return closing_ || active_http_requests_ < max_concurrent_ ||
+                           in_flight_.find(block_idx) != in_flight_.end();
+                });
+                continue;
+            }
+
+            inflight = std::make_shared<InFlightBlock>();
+            in_flight_.emplace(block_idx, inflight);
+            ++active_http_requests_;
+            if (active_http_requests_ > stats_.peak_concurrent_requests) {
+                stats_.peak_concurrent_requests = active_http_requests_;
+            }
+            break;
+        }
     }
 
     std::vector<uint8_t> fetched;
@@ -2601,22 +4184,26 @@ bool HttpRangeBlockImagePort::ensure_block_loaded_sync(uint64_t block_idx, bool 
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (active_http_requests_ > 0) --active_http_requests_;
-        stats_.range_requests++;
         stats_.retry_attempts += retries_used;
         if (ok) {
+            ++stats_.cache_misses;
+            ++stats_.range_requests;
             stats_.network_bytes_downloaded += fetched.size();
-            global_io_diagnostics().record_backend_fetch(fetched.size());
+            auto &diag = global_io_diagnostics();
+            diag.record_miss(1);
+            diag.record_backend_fetch(fetched.size());
+            diag.record_http_range_fetch(fetched.size(), is_readahead);
             if (is_readahead) stats_.readahead_blocks_fetched++;
-            if (sparse_file_ && bitmap_file_ && (block_idx / 8u) < disk_bitmap_.size()) {
+            if (!offline_mode_ && sparse_file_ && bitmap_file_ && (block_idx / 8u) < disk_bitmap_.size()) {
                 if (pwrite_exact_fd(fd_from_ptr(sparse_file_), fetched.data(), fetched.size(), start)) {
                     const size_t bbyte = static_cast<size_t>(block_idx / 8u);
                     const uint8_t bmask = static_cast<uint8_t>(1u << (block_idx % 8u));
                     if ((disk_bitmap_[bbyte] & bmask) == 0) {
                         disk_bitmap_[bbyte] |= bmask;
                         cached_blocks_count_++;
-                        pwrite_exact_fd(fd_from_ptr(bitmap_file_), &disk_bitmap_[bbyte], 1u,
-                                        sizeof(DiskBitmapHeader) + bbyte);
                     }
+                    pwrite_exact_fd(fd_from_ptr(bitmap_file_), &disk_bitmap_[bbyte], 1u,
+                                    bitmap_header_size_ + bbyte);
                 }
             }
             insert_l1_locked(block_idx, std::move(fetched));
@@ -2635,9 +4222,11 @@ bool HttpRangeBlockImagePort::read_block(uint64_t block_idx, uint8_t *copy_out, 
     const size_t blk_len = static_cast<size_t>(std::min<uint64_t>(block_size_, total_size_ - start));
     if (intra + chunk > blk_len) return false;
 
-    for (;;) {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
+    std::shared_ptr<InFlightBlock> inflight;
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        for (;;) {
+            if (closing_) return false;
             auto l1 = l1_map_.find(block_idx);
             if (l1 != l1_map_.end()) {
                 l1_lru_.splice(l1_lru_.begin(), l1_lru_, l1->second);
@@ -2659,15 +4248,71 @@ bool HttpRangeBlockImagePort::read_block(uint64_t block_idx, uint8_t *copy_out, 
                     return true;
                 }
             }
+            if (offline_mode_) return false;
+
+            auto inf = in_flight_.find(block_idx);
+            if (inf != in_flight_.end()) {
+                auto wait_inf = inf->second;
+                in_flight_cv_.wait(lk, [&]() { return closing_ || wait_inf->done; });
+                if (closing_ || !wait_inf->ok) return false;
+                continue;
+            }
+
+            if (active_http_requests_ >= max_concurrent_) {
+                in_flight_cv_.wait(lk, [&]() {
+                    return closing_ || active_http_requests_ < max_concurrent_ ||
+                           in_flight_.find(block_idx) != in_flight_.end();
+                });
+                continue;
+            }
+
+            inflight = std::make_shared<InFlightBlock>();
+            in_flight_.emplace(block_idx, inflight);
+            ++active_http_requests_;
+            if (active_http_requests_ > stats_.peak_concurrent_requests) {
+                stats_.peak_concurrent_requests = active_http_requests_;
+            }
+            break;
         }
-        if (offline_mode_) return false;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            stats_.cache_misses++;
-            global_io_diagnostics().record_miss(1);
-        }
-        if (!ensure_block_loaded_sync(block_idx, false)) return false;
     }
+
+    std::vector<uint8_t> fetched;
+    uint64_t retries_used = 0;
+    const bool ok = !closing_ && fetch_range_exact(start, blk_len, &fetched, &retries_used);
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (active_http_requests_ > 0) --active_http_requests_;
+        stats_.retry_attempts += retries_used;
+        if (ok) {
+            ++stats_.cache_misses;
+            ++stats_.range_requests;
+            stats_.network_bytes_downloaded += fetched.size();
+            auto &diag = global_io_diagnostics();
+            diag.record_miss(1);
+            diag.record_backend_fetch(fetched.size());
+            diag.record_http_range_fetch(fetched.size(), false);
+            if (sparse_file_ && bitmap_file_ && (block_idx / 8u) < disk_bitmap_.size()) {
+                if (pwrite_exact_fd(fd_from_ptr(sparse_file_), fetched.data(), fetched.size(), start)) {
+                    const size_t bbyte = static_cast<size_t>(block_idx / 8u);
+                    const uint8_t bmask = static_cast<uint8_t>(1u << (block_idx % 8u));
+                    if ((disk_bitmap_[bbyte] & bmask) == 0) {
+                        disk_bitmap_[bbyte] |= bmask;
+                        cached_blocks_count_++;
+                    }
+                    pwrite_exact_fd(fd_from_ptr(bitmap_file_), &disk_bitmap_[bbyte], 1u,
+                                    bitmap_header_size_ + bbyte);
+                }
+            }
+            std::memcpy(copy_out, fetched.data() + intra, chunk);
+            insert_l1_locked(block_idx, std::move(fetched));
+        }
+        inflight->done = true;
+        inflight->ok = ok;
+        in_flight_.erase(block_idx);
+    }
+    in_flight_cv_.notify_all();
+    return ok;
 }
 
 bool HttpRangeBlockImagePort::pread(void *buf, size_t size, uint64_t offset) {
@@ -2678,7 +4323,7 @@ bool HttpRangeBlockImagePort::pread(void *buf, size_t size, uint64_t offset) {
     ScopedLogicalReadTracker io_tracker;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (has_last_read_ && offset == last_read_end_) {
+        if (has_last_read_ && offset >= last_read_end_ && (offset - last_read_end_) <= 4096ULL) {
             seq_bytes_ += size;
             ++seq_streak_;
         } else {
@@ -2687,7 +4332,9 @@ bool HttpRangeBlockImagePort::pread(void *buf, size_t size, uint64_t offset) {
         }
         last_read_end_ = offset + size;
         has_last_read_ = true;
-        if (!offline_mode_ && readahead_blocks_ > 0 && seq_streak_ >= 2u) {
+        if (!offline_mode_ && readahead_blocks_ > 0 &&
+            seq_bytes_ > static_cast<uint64_t>(block_size_) &&
+            (seq_streak_ >= 2u || size > static_cast<size_t>(block_size_))) {
             const uint64_t next_blk = ((offset + size - 1ULL) / block_size_) + 1ULL;
             schedule_readahead_locked(next_blk, readahead_blocks_);
         }
@@ -2700,7 +4347,27 @@ bool HttpRangeBlockImagePort::pread(void *buf, size_t size, uint64_t offset) {
         const uint64_t bidx = cur / block_size_;
         const size_t intra = static_cast<size_t>(cur % block_size_);
         const size_t chunk = std::min<size_t>(size - done, block_size_ - intra);
-        if (!read_block(bidx, dst + done, intra, chunk)) return false;
+
+        if (opts_.memory_cache_bytes == 0) {
+            if (offline_mode_) return false;
+            std::vector<uint8_t> tmp;
+            uint64_t retries_used = 0;
+            const uint64_t bstart = bidx * block_size_;
+            const size_t blen = static_cast<size_t>(std::min<uint64_t>(block_size_, total_size_ - bstart));
+            if (!fetch_range_exact(bstart, blen, &tmp, &retries_used)) return false;
+            std::lock_guard<std::mutex> lk(mu_);
+            stats_.retry_attempts += retries_used;
+            ++stats_.cache_misses;
+            ++stats_.range_requests;
+            stats_.network_bytes_downloaded += tmp.size();
+            auto &diag = global_io_diagnostics();
+            diag.record_miss(1);
+            diag.record_backend_fetch(tmp.size());
+            diag.record_http_range_fetch(tmp.size(), false);
+            std::memcpy(dst + done, tmp.data() + intra, chunk);
+        } else {
+            if (!read_block(bidx, dst + done, intra, chunk)) return false;
+        }
         done += chunk;
     }
     {
@@ -2715,13 +4382,20 @@ HttpRangeStats HttpRangeBlockImagePort::stats() const {
     std::lock_guard<std::mutex> lk(mu_);
     HttpRangeStats st = stats_;
     st.offline_mode = offline_mode_;
-    st.l2_complete = (num_blocks_ > 0 && cached_blocks_count_ == num_blocks_);
+    st.l2_complete = (sparse_file_ != nullptr && num_blocks_ > 0 &&
+                      cached_blocks_count_ == num_blocks_);
+    st.range_supported = range_supported_;
+    st.remote_changed_detected = remote_changed_detected_;
+    st.full_download_used = full_download_used_;
+    st.slow_network_detected = slow_network_detected_;
+    st.probe_rtt_ms = probe_rtt_ms_;
+    st.effective_block_size = block_size_;
     return st;
 }
 
 bool HttpRangeBlockImagePort::is_l2_complete() const noexcept {
     std::lock_guard<std::mutex> lk(mu_);
-    return num_blocks_ > 0 && cached_blocks_count_ == num_blocks_;
+    return sparse_file_ != nullptr && num_blocks_ > 0 && cached_blocks_count_ == num_blocks_;
 }
 
 bool download_http_url_to_file(const std::wstring &url,
@@ -2741,10 +4415,30 @@ bool download_http_url_to_file(const std::wstring &url,
     const std::string dest_u8 = wstring_to_utf8_posix(dest_path);
 
     for (uint32_t attempt = 0; attempt <= max_retries; ++attempt) {
+        const std::string tmp = dest_u8 + ".tmp." + std::to_string(::getpid());
+        const int fd = ::open(tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        if (fd < 0) return false;
+
         HttpResponsePosix r;
-        r.max_body_bytes = static_cast<size_t>(std::min<uint64_t>(
-            kMaxHttpDownloadFileBytes, (std::numeric_limits<size_t>::max)()));
-        if (!perform_http_posix(url_u8, false, "", opts, &r)) {
+        r.required_status_for_body = 200;
+        r.stream_fd = fd;
+        const bool ok = perform_http_posix(url_u8, false, "", "", opts, &r);
+        if (ok && r.status == 200) {
+            ::fsync(fd);
+            ::close(fd);
+            if (etag_out) *etag_out = r.etag;
+            if (http_status_out) *http_status_out = static_cast<int>(r.status);
+            if (::rename(tmp.c_str(), dest_u8.c_str()) != 0) {
+                ::unlink(tmp.c_str());
+                return false;
+            }
+            if (bytes_written_out) *bytes_written_out = r.stream_written;
+            return true;
+        }
+        ::close(fd);
+        ::unlink(tmp.c_str());
+
+        if (!ok) {
             if (attempt < max_retries) {
                 ::poll(nullptr, 0, static_cast<int>(compute_retry_delay_ms(opts, attempt, "", false)));
                 continue;
@@ -2752,26 +4446,11 @@ bool download_http_url_to_file(const std::wstring &url,
             return false;
         }
         if (http_status_out) *http_status_out = static_cast<int>(r.status);
-        if (r.status != 200) {
-            if (is_retryable_status(r.status) && attempt < max_retries) {
-                ::poll(nullptr, 0, static_cast<int>(compute_retry_delay_ms(opts, attempt, r.retry_after, !r.retry_after.empty())));
-                continue;
-            }
-            return false;
+        if (is_retryable_status(r.status) && attempt < max_retries) {
+            ::poll(nullptr, 0, static_cast<int>(compute_retry_delay_ms(opts, attempt, r.retry_after, !r.retry_after.empty())));
+            continue;
         }
-        if (etag_out) *etag_out = r.etag;
-        const std::string tmp = dest_u8 + ".tmp." + std::to_string(::getpid());
-        const int fd = ::open(tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
-        if (fd < 0) return false;
-        const bool wok = r.body.empty() || pwrite_exact_fd(fd, r.body.data(), r.body.size(), 0);
-        if (wok) ::fsync(fd);
-        ::close(fd);
-        if (!wok || ::rename(tmp.c_str(), dest_u8.c_str()) != 0) {
-            ::unlink(tmp.c_str());
-            return false;
-        }
-        if (bytes_written_out) *bytes_written_out = r.body.size();
-        return true;
+        return false;
     }
     return false;
 }
