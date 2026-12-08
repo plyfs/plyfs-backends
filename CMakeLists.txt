@@ -73,11 +73,13 @@ set(PLYFS_BACKENDS_SOURCES
     "${UNIONFS_ROOT}/src/backends/common/virtual_disk_container.cpp"
     "${UNIONFS_ROOT}/src/backends/common/android_container.cpp"
     "${UNIONFS_ROOT}/src/backends/common/dmg_container.cpp"
+    "${UNIONFS_ROOT}/src/backends/common/deflate_checkpoint.cpp"
     "${UNIONFS_ROOT}/src/backends/common/posix_image_factory.cpp"
     "${UNIONFS_ROOT}/src/backends/sftp/sftp_uri.cpp"
     "${UNIONFS_ROOT}/src/backends/iso/iso9660_fs.cpp"
     "${UNIONFS_ROOT}/src/backends/udf/udf_fs.cpp"
     "${UNIONFS_ROOT}/src/backends/asar/asar_fs.cpp"
+    "${UNIONFS_ROOT}/src/backends/zip/zip_fs.cpp"
     "${UNIONFS_ROOT}/src/backends/erofs/erofs_fs.cpp"
     "${UNIONFS_ROOT}/src/backends/f2fs/f2fs_fs.cpp"
     "${UNIONFS_ROOT}/src/backends/wim/wim_fs.cpp"
@@ -96,7 +98,7 @@ endif()
 # 边界检查：确保不引入 GPL 组件、archive(Win32) 或 Win32 前端目录
 foreach(_s IN LISTS PLYFS_BACKENDS_SOURCES)
     file(RELATIVE_PATH _rel "${UNIONFS_ROOT}" "${_s}")
-    if(NOT _rel MATCHES "^src/backends/(common|sftp|iso|udf|asar|erofs|f2fs|wim|ext2|exfat|apfs|btrfs|xfs)/")
+    if(NOT _rel MATCHES "^src/backends/(common|sftp|iso|udf|asar|zip|erofs|f2fs|wim|ext2|exfat|apfs|btrfs|xfs)/")
         message(FATAL_ERROR "plyfs-backends-only 包含越界源文件: ${_s}")
     endif()
 endforeach()
@@ -215,4 +217,17 @@ if(PLYFS_BACKENDS_BUILD_TESTS)
         target_compile_definitions(test_fa15_11_linux_backends PRIVATE FASTFS_HAS_ZLIB=1)
     endif()
     add_test(NAME test_fa15_11_linux_backends COMMAND test_fa15_11_linux_backends)
+
+    add_executable(test_zip_deflate_checkpoint
+        "${UNIONFS_ROOT}/tests/test_zip_deflate_checkpoint.cpp"
+    )
+    target_compile_options(test_zip_deflate_checkpoint PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(test_zip_deflate_checkpoint PRIVATE plyfs_backends::plyfs_backends ZLIB::ZLIB)
+    if(ZSTD_INCLUDE_DIR AND ZSTD_LIBRARY)
+        target_include_directories(test_zip_deflate_checkpoint PRIVATE "${ZSTD_INCLUDE_DIR}")
+        target_link_libraries(test_zip_deflate_checkpoint PRIVATE "${ZSTD_LIBRARY}")
+        target_compile_definitions(test_zip_deflate_checkpoint PRIVATE PLYFS_HAVE_ZSTD_HEADER=1)
+    endif()
+    add_test(NAME test_zip_deflate_checkpoint COMMAND test_zip_deflate_checkpoint)
+    set_tests_properties(test_zip_deflate_checkpoint PROPERTIES TIMEOUT 60)
 endif()

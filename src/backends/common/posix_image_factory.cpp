@@ -16,6 +16,7 @@
 #include "../udf/udf_fs.h"
 #include "../wim/wim_fs.h"
 #include "../xfs/xfs_fs.h"
+#include "../zip/zip_fs.h"
 #include "vfsbridge/cached_posix_fs_ops.h"
 #include "vfsbridge/posix_backend_adapter.h"
 
@@ -166,6 +167,9 @@ std::string detect_fs_magic_format(BlockImagePort &port) {
     if (asar_backend::AsarFs::probe_port(port)) {
         return "asar";
     }
+    if (zip_backend::ZipFs::probe_port(port)) {
+        return "zip";
+    }
     return {};
 }
 
@@ -207,12 +211,19 @@ std::unique_ptr<plyfs::PosixFsOps> instantiate_fs(std::unique_ptr<BlockImagePort
     } else if (fmt == "xfs") {
         auto p = std::make_unique<xfs_backend::XfsFs>(std::move(port));
         if (p->is_loaded()) fs = std::move(p);
+    } else if (fmt == "zip") {
+        auto p = std::make_unique<zip_backend::ZipFs>(std::move(port));
+        if (p->is_loaded()) {
+            fs = std::move(p);
+        } else if (error_out && !p->last_error().empty()) {
+            *error_out = p->last_error();
+        }
     } else {
         if (error_out) *error_out = "unsupported image format: " + fmt;
         return nullptr;
     }
 
-    if (!fs && error_out) {
+    if (!fs && error_out && error_out->empty()) {
         *error_out = "failed to mount filesystem image (" + fmt + ")";
     }
     return fs;
@@ -223,7 +234,7 @@ std::unique_ptr<plyfs::PosixFsOps> instantiate_fs(std::unique_ptr<BlockImagePort
 bool is_supported_posix_image_format(const std::string &hint_lower) noexcept {
     const std::string h = to_lower_ascii(hint_lower);
     return h == "image" || h == "iso" || h == "udf" || h == "asar" ||
-           h == "wim" || h == "ext2" || h == "ext3" || h == "ext4" ||
+           h == "wim" || h == "zip" || h == "ext2" || h == "ext3" || h == "ext4" ||
            h == "exfat" || h == "erofs" || h == "f2fs" || h == "apfs" ||
            h == "btrfs" || h == "xfs";
 }
@@ -233,7 +244,8 @@ std::unique_ptr<plyfs::PosixFsOps> open_posix_image_fs(
     const std::string &format_hint,
     bool readonly,
     std::string *detected_format_out,
-    std::string *error_out) {
+    std::string *error_out,
+    const HttpRangeOptions *http_opts) {
     if (detected_format_out) detected_format_out->clear();
     if (error_out) error_out->clear();
     if (spec_utf8.empty()) {
@@ -246,7 +258,7 @@ std::unique_ptr<plyfs::PosixFsOps> open_posix_image_fs(
     extract_wim_img_specifier(spec_utf8, &clean_spec, &wim_img_idx);
 
     std::string port_err;
-    auto port = open_block_container_utf8(clean_spec, readonly, &port_err);
+    auto port = open_block_container_utf8(clean_spec, readonly, &port_err, http_opts);
     if (!port || !port->is_open()) {
         if (error_out) {
             *error_out = port_err.empty() ? "failed to open block container" : port_err;
@@ -255,6 +267,9 @@ std::unique_ptr<plyfs::PosixFsOps> open_posix_image_fs(
     }
 
     std::string fmt = to_lower_ascii(format_hint);
+    if (fmt == "archive" && zip_backend::ZipFs::probe_port(*port)) {
+        fmt = "zip";
+    }
     const bool auto_detect = (fmt.empty() || fmt == "auto" || fmt == "image");
     size_t discovered_partitions = 0;
 
@@ -269,7 +284,7 @@ std::unique_ptr<plyfs::PosixFsOps> open_posix_image_fs(
                         if (sp.byte_length == 0) continue;
                         std::string sub_err;
                         auto sub = open_block_container_utf8(
-                            clean_spec + "#part=" + std::to_string(sp.index), readonly, &sub_err);
+                            clean_spec + "#part=" + std::to_string(sp.index), readonly, &sub_err, http_opts);
                         if (!sub || !sub->is_open()) continue;
                         const std::string sub_fmt = detect_fs_magic_format(*sub);
                         if (!sub_fmt.empty()) {
@@ -302,9 +317,13 @@ std::unique_ptr<plyfs::PosixFsOps> open_posix_image_fs(
             }
         }
         if (fmt.empty()) {
-            const std::string low_path = to_lower_ascii(clean_spec);
+            std::string low_path = to_lower_ascii(clean_spec);
+            const size_t qpos = low_path.find('?');
+            if (qpos != std::string::npos) low_path.resize(qpos);
             if (low_path.size() >= 5u && low_path.compare(low_path.size() - 5u, 5u, ".asar") == 0) {
                 fmt = "asar";
+            } else if (low_path.size() >= 4u && low_path.compare(low_path.size() - 4u, 4u, ".zip") == 0) {
+                fmt = "zip";
             } else if (low_path.size() >= 4u && low_path.compare(low_path.size() - 4u, 4u, ".iso") == 0) {
                 fmt = "iso";
             } else if (low_path.size() >= 4u && low_path.compare(low_path.size() - 4u, 4u, ".udf") == 0) {

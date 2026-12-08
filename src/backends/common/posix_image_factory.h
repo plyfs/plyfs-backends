@@ -16,6 +16,8 @@ class PosixFsOps;
 
 namespace unionfs_backends {
 
+struct HttpRangeOptions;
+
 struct PosixImagePartitionSummary {
     uint32_t index = 0;       // 1-based partition index
     std::string name;         // GPT or Android super partition name
@@ -48,7 +50,8 @@ std::unique_ptr<plyfs::PosixFsOps> open_posix_image_fs(
     const std::string &format_hint = "",
     bool readonly = true,
     std::string *detected_format_out = nullptr,
-    std::string *error_out = nullptr);
+    std::string *error_out = nullptr,
+    const HttpRangeOptions *http_opts = nullptr);
 
 /// 探查镜像容器链、分区表、文件系统格式及根目录项（供跨平台 plyfs inspect CLI 调用）。
 PosixImageInspectResult inspect_posix_image_utf8(const std::string &spec_utf8);
