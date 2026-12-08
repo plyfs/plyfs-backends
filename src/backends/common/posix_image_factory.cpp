@@ -2,8 +2,11 @@
 #include "android_container.h"
 #include "block_image_port.h"
 #include "dmg_container.h"
+#include "http_range_port.h"
+#include "network_url_auth.h"
 #include "partition_container.h"
 #include "virtual_disk_container.h"
+#include "../webdav/webdav_fs.h"
 
 #include "../apfs/apfs_fs.h"
 #include "../asar/asar_fs.h"
@@ -236,7 +239,7 @@ bool is_supported_posix_image_format(const std::string &hint_lower) noexcept {
     return h == "image" || h == "iso" || h == "udf" || h == "asar" ||
            h == "wim" || h == "zip" || h == "ext2" || h == "ext3" || h == "ext4" ||
            h == "exfat" || h == "erofs" || h == "f2fs" || h == "apfs" ||
-           h == "btrfs" || h == "xfs";
+           h == "btrfs" || h == "xfs" || h == "webdav" || h == "dav";
 }
 
 std::unique_ptr<plyfs::PosixFsOps> open_posix_image_fs(
@@ -257,9 +260,34 @@ std::unique_ptr<plyfs::PosixFsOps> open_posix_image_fs(
     uint32_t wim_img_idx = 1u;
     extract_wim_img_specifier(spec_utf8, &clean_spec, &wim_img_idx);
 
+    const std::string hint_low = to_lower_ascii(format_hint);
+    if (hint_low == "webdav" || hint_low == "dav" ||
+        (is_webdav_url_utf8(clean_spec) && !clean_spec.empty() && clean_spec.back() == '/')) {
+        auto dav = std::make_unique<webdav_backend::WebDavFs>(clean_spec, readonly, http_opts);
+        if (dav->is_loaded()) {
+            if (detected_format_out) *detected_format_out = "webdav";
+            if (dav->is_readonly()) {
+                return std::make_unique<plyfs::CachedPosixFsOps>(std::move(dav));
+            }
+            return dav;
+        }
+        if (error_out) *error_out = dav->last_error();
+        return nullptr;
+    }
+
     std::string port_err;
     auto port = open_block_container_utf8(clean_spec, readonly, &port_err, http_opts);
     if (!port || !port->is_open()) {
+        if (is_webdav_url_utf8(clean_spec)) {
+            auto dav = std::make_unique<webdav_backend::WebDavFs>(clean_spec, readonly, http_opts);
+            if (dav->is_loaded()) {
+                if (detected_format_out) *detected_format_out = "webdav";
+                if (dav->is_readonly()) {
+                    return std::make_unique<plyfs::CachedPosixFsOps>(std::move(dav));
+                }
+                return dav;
+            }
+        }
         if (error_out) {
             *error_out = port_err.empty() ? "failed to open block container" : port_err;
         }

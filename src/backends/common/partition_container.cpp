@@ -1,8 +1,10 @@
 #include "partition_container.h"
 #include "android_container.h"
 #include "dmg_container.h"
+#include "ftp_range_port.h"
 #include "http_range_port.h"
 #include "io_diagnostics.h"
+#include "network_url_auth.h"
 #include "virtual_disk_container.h"
 
 #include <algorithm>
@@ -501,25 +503,48 @@ std::unique_ptr<BlockImagePort> open_block_container(
     }
 
     std::unique_ptr<BlockImagePort> port;
-    if (is_http_url(path)) {
+    if (is_http_url(path) || is_webdav_url(path) || is_s3_url(path)) {
         if (!readonly) {
-            if (error_out) *error_out = "HTTP remote block image is strictly read-only";
+            if (error_out) *error_out = "HTTP/WebDAV/S3 remote block image is strictly read-only";
             return nullptr;
         }
-        const HttpRangeOptions effective_http = http_opts
+        HttpRangeOptions effective_http = http_opts
             ? *http_opts
             : HttpRangeBlockImagePort::default_options_from_env();
-        auto http_port = std::make_unique<HttpRangeBlockImagePort>(path, effective_http);
+        std::wstring resolved_url;
+        std::string resolve_err;
+        if (!resolve_http_family_url(path, &resolved_url, &effective_http, &resolve_err)) {
+            if (error_out) *error_out = resolve_err.empty() ? "invalid remote URL" : resolve_err;
+            return nullptr;
+        }
+        auto http_port = std::make_unique<HttpRangeBlockImagePort>(resolved_url, effective_http);
         if (!http_port->is_open()) {
             if (error_out) {
                 const std::string detail = http_port->last_error();
                 *error_out = detail.empty()
-                    ? std::string("HTTP endpoint unreachable or Range unsupported")
+                    ? std::string("HTTP/S3/WebDAV endpoint unreachable or Range unsupported")
                     : detail;
             }
             return nullptr;
         }
         port = std::move(http_port);
+    } else if (is_ftp_url(path)) {
+        if (!readonly) {
+            if (error_out) *error_out = "FTP remote block image is strictly read-only";
+            return nullptr;
+        }
+        const HttpRangeOptions effective_http = http_opts
+            ? *http_opts
+            : HttpRangeBlockImagePort::default_options_from_env();
+        auto ftp_port = std::make_unique<FtpRangeBlockImagePort>(path, effective_http);
+        if (!ftp_port->is_open()) {
+            if (error_out) {
+                const std::string detail = ftp_port->last_error();
+                *error_out = detail.empty() ? std::string("FTP endpoint unreachable or SIZE failed") : detail;
+            }
+            return nullptr;
+        }
+        port = std::move(ftp_port);
     } else {
         port = std::make_unique<FileBlockImagePort>(path, readonly);
         if (!port->is_open()) {

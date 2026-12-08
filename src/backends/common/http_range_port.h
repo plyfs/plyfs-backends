@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -41,6 +42,10 @@ struct HttpRangeOptions {
     uint32_t retry_base_delay_ms = 100u;
     uint32_t retry_max_delay_ms = 5000u;
     std::vector<std::pair<std::string, std::string>> custom_headers;
+    using HttpRequestSigner = std::function<std::vector<std::pair<std::string, std::string>>(
+        const std::string &method,
+        const std::string &url_utf8)>;
+    HttpRequestSigner request_signer;
     std::wstring proxy_url;      // 空=系统自动代理(loopback 直连); "direct"/"none"=NO_PROXY; 或 "http://host:port" / "host:port"
     std::wstring proxy_bypass;
     bool allow_offline_cache_fallback = false;

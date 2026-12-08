@@ -648,9 +648,24 @@ bool perform_http_request(const std::wstring &url,
     DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
     api.set_option(req, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
 
-    if (!extra_headers.empty()) {
-        if (!api.add_headers(req, extra_headers.c_str(),
-                             static_cast<DWORD>(extra_headers.size()),
+    std::wstring effective_headers = extra_headers;
+    if (opts.request_signer) {
+        std::string verb_utf8;
+        for (const wchar_t *p = verb; p && *p; ++p) verb_utf8.push_back(static_cast<char>(*p));
+        std::string url_utf8;
+        const int ulen = WideCharToMultiByte(CP_UTF8, 0, url.c_str(), static_cast<int>(url.size()),
+                                             nullptr, 0, nullptr, nullptr);
+        if (ulen > 0) {
+            url_utf8.resize(static_cast<size_t>(ulen));
+            WideCharToMultiByte(CP_UTF8, 0, url.c_str(), static_cast<int>(url.size()),
+                                &url_utf8[0], ulen, nullptr, nullptr);
+        }
+        const auto signed_hdrs = opts.request_signer(verb_utf8, url_utf8);
+        effective_headers += build_sanitized_headers_w(signed_hdrs);
+    }
+    if (!effective_headers.empty()) {
+        if (!api.add_headers(req, effective_headers.c_str(),
+                             static_cast<DWORD>(effective_headers.size()),
                              WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE))
             return false;
     }
@@ -2293,7 +2308,18 @@ bool download_http_url_to_file(const std::wstring &url,
 
     const HttpRangeOptions effective_opts = options ? *options : HttpRangeOptions{};
     const uint32_t max_retries = std::clamp<uint32_t>(effective_opts.max_retries, 0u, 10u);
-    const std::wstring custom_hdr_w = build_sanitized_headers_w(effective_opts.custom_headers);
+    std::wstring custom_hdr_w = build_sanitized_headers_w(effective_opts.custom_headers);
+    if (effective_opts.request_signer) {
+        std::string url_utf8;
+        const int ulen = WideCharToMultiByte(CP_UTF8, 0, url.c_str(), static_cast<int>(url.size()),
+                                             nullptr, 0, nullptr, nullptr);
+        if (ulen > 0) {
+            url_utf8.resize(static_cast<size_t>(ulen));
+            WideCharToMultiByte(CP_UTF8, 0, url.c_str(), static_cast<int>(url.size()),
+                                &url_utf8[0], ulen, nullptr, nullptr);
+        }
+        custom_hdr_w += build_sanitized_headers_w(effective_opts.request_signer("GET", url_utf8));
+    }
 
     const auto &api = WinHttpApi::get();
     bool force_direct = false;
@@ -2995,6 +3021,11 @@ bool perform_posix_socket_http(const std::string &url,
     for (const auto &kv : sanitize_headers(opts.custom_headers)) {
         req += kv.first + ": " + kv.second + "\r\n";
     }
+    if (opts.request_signer) {
+        for (const auto &kv : sanitize_headers(opts.request_signer(is_head ? "HEAD" : "GET", url))) {
+            req += kv.first + ": " + kv.second + "\r\n";
+        }
+    }
     req += "\r\n";
 
     size_t sent = 0;
@@ -3175,6 +3206,12 @@ bool perform_http_posix(const std::string &url,
         for (const auto &kv : sanitize_headers(opts.custom_headers)) {
             const std::string hline = kv.first + ": " + kv.second;
             slist = curl.slist_append(slist, hline.c_str());
+        }
+        if (opts.request_signer) {
+            for (const auto &kv : sanitize_headers(opts.request_signer(is_head ? "HEAD" : "GET", url))) {
+                const std::string hline = kv.first + ": " + kv.second;
+                slist = curl.slist_append(slist, hline.c_str());
+            }
         }
         if (!if_range_hdr.empty() && !contains_crlf(if_range_hdr)) {
             const std::string hline = "If-Range: " + if_range_hdr;

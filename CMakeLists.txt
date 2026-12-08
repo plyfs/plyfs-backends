@@ -69,6 +69,8 @@ set(PLYFS_BACKENDS_SOURCES
     "${UNIONFS_ROOT}/src/backends/common/io_diagnostics.cpp"
     "${UNIONFS_ROOT}/src/backends/common/block_image_port.cpp"
     "${UNIONFS_ROOT}/src/backends/common/http_range_port.cpp"
+    "${UNIONFS_ROOT}/src/backends/common/network_url_auth.cpp"
+    "${UNIONFS_ROOT}/src/backends/common/ftp_range_port.cpp"
     "${UNIONFS_ROOT}/src/backends/common/partition_container.cpp"
     "${UNIONFS_ROOT}/src/backends/common/virtual_disk_container.cpp"
     "${UNIONFS_ROOT}/src/backends/common/android_container.cpp"
@@ -80,6 +82,7 @@ set(PLYFS_BACKENDS_SOURCES
     "${UNIONFS_ROOT}/src/backends/udf/udf_fs.cpp"
     "${UNIONFS_ROOT}/src/backends/asar/asar_fs.cpp"
     "${UNIONFS_ROOT}/src/backends/zip/zip_fs.cpp"
+    "${UNIONFS_ROOT}/src/backends/webdav/webdav_fs.cpp"
     "${UNIONFS_ROOT}/src/backends/erofs/erofs_fs.cpp"
     "${UNIONFS_ROOT}/src/backends/f2fs/f2fs_fs.cpp"
     "${UNIONFS_ROOT}/src/backends/wim/wim_fs.cpp"
@@ -98,7 +101,7 @@ endif()
 # 边界检查：确保不引入 GPL 组件、archive(Win32) 或 Win32 前端目录
 foreach(_s IN LISTS PLYFS_BACKENDS_SOURCES)
     file(RELATIVE_PATH _rel "${UNIONFS_ROOT}" "${_s}")
-    if(NOT _rel MATCHES "^src/backends/(common|sftp|iso|udf|asar|zip|erofs|f2fs|wim|ext2|exfat|apfs|btrfs|xfs)/")
+    if(NOT _rel MATCHES "^src/backends/(common|sftp|iso|udf|asar|zip|webdav|erofs|f2fs|wim|ext2|exfat|apfs|btrfs|xfs)/")
         message(FATAL_ERROR "plyfs-backends-only 包含越界源文件: ${_s}")
     endif()
 endforeach()
@@ -168,6 +171,8 @@ if(PLYFS_BACKENDS_INSTALL)
     install(FILES "${UNIONFS_ROOT}/src/backends/common/posix_image_factory.h"
                   "${UNIONFS_ROOT}/src/backends/common/block_image_port.h"
                   "${UNIONFS_ROOT}/src/backends/common/http_range_port.h"
+                  "${UNIONFS_ROOT}/src/backends/common/network_url_auth.h"
+                  "${UNIONFS_ROOT}/src/backends/common/ftp_range_port.h"
                   "${UNIONFS_ROOT}/src/backends/common/partition_container.h"
                   "${UNIONFS_ROOT}/src/backends/common/virtual_disk_container.h"
                   "${UNIONFS_ROOT}/src/backends/common/android_container.h"
@@ -178,6 +183,9 @@ if(PLYFS_BACKENDS_INSTALL)
     install(FILES "${UNIONFS_ROOT}/src/backends/sftp/sftp_uri.h"
                   "${UNIONFS_ROOT}/src/backends/sftp/sftp_fs.h"
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/plyfs_backends/sftp"
+    )
+    install(FILES "${UNIONFS_ROOT}/src/backends/webdav/webdav_fs.h"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/plyfs_backends/webdav"
     )
     install(TARGETS plyfs_backends
         EXPORT plyfs_backendsTargets
