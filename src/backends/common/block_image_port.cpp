@@ -205,6 +205,7 @@ bool FileBlockImagePort::pwrite(const void *buf, size_t size, uint64_t offset) {
             return false;
         done += wr;
     }
+    if (offset + done > size_) size_ = offset + done;
     return true;
 #else
     const uint8_t *src = static_cast<const uint8_t *>(buf);
@@ -218,6 +219,7 @@ bool FileBlockImagePort::pwrite(const void *buf, size_t size, uint64_t offset) {
         if (n == 0) return false;
         done += static_cast<size_t>(n);
     }
+    if (offset + done > size_) size_ = offset + done;
     return true;
 #endif
 }

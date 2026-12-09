@@ -812,7 +812,7 @@ bool VhdxBlockImagePort::pread(void *buf, size_t size, uint64_t offset) {
             if (!safe_mul_u64((entry >> 20) & 0xFFFFFFFFFFFull, 1048576ull, &file_off) ||
                 file_off == 0 ||
                 !safe_add_u64(file_off, in_blk, &read_off) ||
-                read_off > inner_->size() || chunk > inner_->size() - read_off)
+                read_off > backing_size_ || chunk > backing_size_ - read_off)
                 return false;
             if (!inner_->pread(dst, chunk, read_off))
                 return false;
