@@ -49,9 +49,49 @@ static std::unique_ptr<Backend> create_archive_basic_backend(const std::wstring 
     return b;
 }
 
+static std::unique_ptr<Backend> create_writable_zip_backend(const std::wstring &path) {
+    const bool is_http = unionfs_backends::is_remote_network_url(path);
+    std::string port_err;
+    auto port = unionfs_backends::open_block_container(path, /*readonly=*/is_http, &port_err);
+    if ((!port || !port->is_open()) && !is_http) {
+        port = unionfs_backends::open_block_container(path, /*readonly=*/true, &port_err);
+    }
+    if (!port || !port->is_open() || !unionfs_backends::zip_backend::ZipFs::probe_port(*port)) {
+        return nullptr;
+    }
+    auto zfs = std::make_unique<unionfs_backends::zip_backend::ZipFs>(std::move(port));
+    if (!zfs->is_loaded()) {
+        std::fprintf(stderr, "[ZipRW] failed to load ZIP: %s\n", zfs->last_error().c_str());
+        return nullptr;
+    }
+    if (zfs->is_readonly()) {
+        auto cached = std::make_unique<plyfs::CachedPosixFsOps>(std::move(zfs));
+        return std::make_unique<plyfs::PosixBackendAdapter>(std::move(cached));
+    }
+    return std::make_unique<plyfs::PosixBackendAdapter>(std::move(zfs));
+}
+
+static bool probe_zip_file(const std::wstring &path) {
+    auto port = unionfs_backends::open_block_container(path, /*readonly=*/true);
+    return port && port->is_open() && unionfs_backends::zip_backend::ZipFs::probe_port(*port);
+}
+
 VFSBRIDGE_EXPORT_PLUGIN_ABI()
 
 extern "C" __declspec(dllexport) void vfsbridge_plugin_init() {
     vfsbridge_register_backend(BackendType::Archive, create_archive_basic_backend);
-    std::fprintf(stderr, "[ArchiveBasic] plugin registered (pure MIT ZIP/TAR/.tar.{gz,zst,xz,bz2} streaming + optional runtime libarchive)\n");
+
+    BackendDescriptor zip_desc;
+    zip_desc.name = "zip";
+    zip_desc.plugin_dll = L"archive-backend.dll";
+    zip_desc.capabilities = BACKEND_CAP_READONLY | BACKEND_CAP_WRITABLE |
+                            BACKEND_CAP_REMOTE_HTTP | BACKEND_CAP_SHELL_VISIBLE;
+    zip_desc.creator = create_writable_zip_backend;
+    zip_desc.probe_path = probe_zip_file;
+    zip_desc.extensions = {".zip"};
+    zip_desc.probe_tier = ProbeTier::FileSystem;
+    zip_desc.probe_priority = 145;
+    vfsbridge_register_backend_desc(zip_desc);
+
+    std::fprintf(stderr, "[ArchiveBasic] plugin registered (pure MIT RW ZIP + RO TAR/.tar.{gz,zst,xz,bz2} streaming)\n");
 }

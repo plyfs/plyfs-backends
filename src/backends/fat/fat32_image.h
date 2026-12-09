@@ -1,7 +1,9 @@
 #pragma once
 
 #include "vfsbridge/backend.h"
+#include "../common/block_image_port.h"
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -113,7 +115,7 @@ private:
     bool is_valid_fat_name(const std::wstring &name) const;
 
     std::wstring image_path_;
-    void *file_handle_ = nullptr; // Win32 HANDLE
+    std::unique_ptr<unionfs_backends::BlockImagePort> port_;
     uint64_t image_size_bytes_ = 0;
     bool loaded_ = false;
     bool readonly_ = false;

@@ -63,27 +63,28 @@ private:
 };
 
 /**
- * VHDX 虚拟磁盘容器适配器（FA14.10，纯 MIT，只读）。
+ * VHDX 虚拟磁盘容器适配器（FA14.10，纯 MIT，Fixed/Dynamic 读写）。
  *
  * 支持 Microsoft VHDX 1.0（Fixed 与 Dynamic VHDX，不含 Differencing），
  * 校验 Header 1/2 与 Region Table 1/2 CRC-32C，解析 Metadata Table 与
- * 交错式 BAT（含 Sector Bitmap 步进）。
+ * 交错式 BAT（含 Sector Bitmap 步进）。当 LogGuid 全零且底层端口可写时，
+ * 支持 Fixed 块原地覆盖与 Dynamic 按需 1 MiB 对齐块分配及 Header 序列号更新。
  */
 class VhdxBlockImagePort final : public BlockImagePort {
 public:
     explicit VhdxBlockImagePort(std::unique_ptr<BlockImagePort> inner);
-    ~VhdxBlockImagePort() override = default;
+    ~VhdxBlockImagePort() override;
 
     static bool is_vhdx(BlockImagePort *inner);
     static uint32_t crc32c(const void *data, size_t len,
                            size_t zero_offset = SIZE_MAX, size_t zero_len = 0) noexcept;
 
     bool is_open() const noexcept override { return inner_ && inner_->is_open() && valid_; }
-    bool is_readonly() const noexcept override { return true; }
+    bool is_readonly() const noexcept override { return !inner_ || inner_->is_readonly() || log_dirty_; }
     uint64_t size() const noexcept override { return virtual_size_; }
     bool pread(void *buf, size_t size, uint64_t offset) override;
     bool pwrite(const void *buf, size_t size, uint64_t offset) override;
-    bool flush() override { return true; }
+    bool flush() override;
 
     uint32_t block_size() const noexcept { return block_size_; }
     uint32_t logical_sector_size() const noexcept { return logical_sector_size_; }
@@ -92,9 +93,12 @@ private:
     bool parse_headers();
     bool parse_regions();
     bool parse_metadata();
+    bool allocate_block_locked(uint64_t bat_idx, uint64_t *file_off_out);
+    bool commit_header_locked();
 
     std::unique_ptr<BlockImagePort> inner_;
     uint64_t virtual_size_ = 0;
+    uint64_t backing_size_ = 0;
     uint64_t bat_offset_ = 0;
     uint32_t bat_length_ = 0;
     uint64_t meta_offset_ = 0;
@@ -102,6 +106,11 @@ private:
     uint32_t block_size_ = 0;
     uint32_t logical_sector_size_ = 512;
     uint64_t chunk_ratio_ = 0;
+    uint64_t active_hdr_offset_ = 0x10000ull;
+    uint64_t active_hdr_seq_ = 0;
+    std::vector<uint8_t> active_hdr_bytes_;
+    bool log_dirty_ = false;
+    bool header_dirty_ = false;
     std::vector<uint64_t> bat_;
     std::mutex mu_;
     bool valid_ = false;

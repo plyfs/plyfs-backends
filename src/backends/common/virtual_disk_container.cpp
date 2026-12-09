@@ -625,7 +625,14 @@ VhdxBlockImagePort::VhdxBlockImagePort(std::unique_ptr<BlockImagePort> inner)
     for (size_t i = 0; i < bat_.size(); ++i)
         bat_[i] = rd64_le(raw_bat.data() + i * 8u);
 
+    backing_size_ = inner_->size();
     valid_ = true;
+}
+
+VhdxBlockImagePort::~VhdxBlockImagePort() {
+    if (valid_ && !is_readonly()) {
+        flush();
+    }
 }
 
 bool VhdxBlockImagePort::parse_headers() {
@@ -648,7 +655,20 @@ bool VhdxBlockImagePort::parse_headers() {
         const uint64_t seq = rd64_le(hdr.data() + 8);
         if (!found || seq >= best_seq) {
             best_seq = seq;
+            active_hdr_offset_ = off;
+            active_hdr_seq_ = seq;
+            active_hdr_bytes_ = hdr;
             found = true;
+        }
+    }
+    if (found) {
+        // MS-VHDX: non-zero LogGuid (bytes 48..63) indicates an un-replayed log; stay read-only.
+        log_dirty_ = false;
+        for (size_t i = 48; i < 64; ++i) {
+            if (active_hdr_bytes_[i] != 0) {
+                log_dirty_ = true;
+                break;
+            }
         }
     }
     return found;
@@ -811,8 +831,121 @@ bool VhdxBlockImagePort::pread(void *buf, size_t size, uint64_t offset) {
     return true;
 }
 
-bool VhdxBlockImagePort::pwrite(const void *, size_t, uint64_t) {
-    return false;
+bool VhdxBlockImagePort::allocate_block_locked(uint64_t bat_idx, uint64_t *file_off_out) {
+    if (!inner_ || is_readonly() || bat_idx >= bat_.size())
+        return false;
+    constexpr uint64_t kAlign = 1048576ull; // VHDX payload blocks MUST be 1 MiB aligned
+    const uint64_t alloc_off = ((backing_size_ + kAlign - 1ull) / kAlign) * kAlign;
+    if (alloc_off == 0)
+        return false;
+
+    // Zero-initialize the new payload block on disk before publishing its BAT entry
+    std::vector<uint8_t> zeros(65536u, 0u);
+    uint64_t written = 0;
+    while (written < block_size_) {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(zeros.size(), block_size_ - written));
+        if (!inner_->pwrite(zeros.data(), n, alloc_off + written))
+            return false;
+        written += n;
+    }
+
+    const uint64_t new_entry = ((alloc_off / kAlign) << 20) | 6ull; // PAYLOAD_BLOCK_FULLY_PRESENT
+    uint8_t raw_ent[8] = {};
+    for (int i = 0; i < 8; ++i)
+        raw_ent[i] = static_cast<uint8_t>((new_entry >> (i * 8)) & 0xFFu);
+
+    if (!inner_->pwrite(raw_ent, sizeof(raw_ent), bat_offset_ + bat_idx * 8ull))
+        return false;
+
+    bat_[static_cast<size_t>(bat_idx)] = new_entry;
+    backing_size_ = alloc_off + block_size_;
+    if (file_off_out)
+        *file_off_out = alloc_off;
+    return true;
+}
+
+bool VhdxBlockImagePort::commit_header_locked() {
+    if (!header_dirty_ || active_hdr_bytes_.size() != 4096u || is_readonly())
+        return true;
+
+    // Bump SequenceNumber (offset 8, u64 LE) and DataWriteGuid (offset 32..47) into alternate header
+    active_hdr_seq_ += 1ull;
+    const uint64_t next_off = (active_hdr_offset_ == 0x10000ull) ? 0x20000ull : 0x10000ull;
+    for (int i = 0; i < 8; ++i)
+        active_hdr_bytes_[8 + i] = static_cast<uint8_t>((active_hdr_seq_ >> (i * 8)) & 0xFFu);
+    // Increment DataWriteGuid low 64-bit word (bytes 32..39) to signal data mutation
+    uint64_t dw_lo = rd64_le(active_hdr_bytes_.data() + 32) + 1ull;
+    for (int i = 0; i < 8; ++i)
+        active_hdr_bytes_[32 + i] = static_cast<uint8_t>((dw_lo >> (i * 8)) & 0xFFu);
+    // Recompute CRC-32C with checksum field (bytes 4..7) zeroed
+    const uint32_t crc = crc32c(active_hdr_bytes_.data(), active_hdr_bytes_.size(), 4, 4);
+    for (int i = 0; i < 4; ++i)
+        active_hdr_bytes_[4 + i] = static_cast<uint8_t>((crc >> (i * 8)) & 0xFFu);
+
+    if (!inner_->pwrite(active_hdr_bytes_.data(), active_hdr_bytes_.size(), next_off))
+        return false;
+    active_hdr_offset_ = next_off;
+    header_dirty_ = false;
+    return true;
+}
+
+bool VhdxBlockImagePort::pwrite(const void *buf, size_t size, uint64_t offset) {
+    if (!is_open() || is_readonly()) return false;
+    if (size == 0) return true;
+    if (offset > virtual_size_ || size > virtual_size_ - offset)
+        return false;
+
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto *src = static_cast<const uint8_t *>(buf);
+    size_t remain = size;
+    uint64_t cur = offset;
+
+    while (remain > 0) {
+        const uint64_t blk_idx = cur / block_size_;
+        const uint32_t in_blk = static_cast<uint32_t>(cur % block_size_);
+        const size_t chunk = std::min<size_t>(remain, block_size_ - in_blk);
+
+        const uint64_t bat_idx = blk_idx + (blk_idx / chunk_ratio_);
+        if (bat_idx >= bat_.size())
+            return false;
+
+        const uint64_t entry = bat_[static_cast<size_t>(bat_idx)];
+        const uint8_t state = static_cast<uint8_t>(entry & 0x7u);
+        uint64_t file_off = 0;
+
+        if (state == 6u) { // PAYLOAD_BLOCK_FULLY_PRESENT
+            if (!safe_mul_u64((entry >> 20) & 0xFFFFFFFFFFFull, 1048576ull, &file_off) ||
+                file_off == 0)
+                return false;
+        } else if (state <= 3u) {
+            if (!allocate_block_locked(bat_idx, &file_off))
+                return false;
+        } else {
+            return false;
+        }
+
+        uint64_t write_off = 0;
+        if (!safe_add_u64(file_off, in_blk, &write_off))
+            return false;
+        if (!inner_->pwrite(src, chunk, write_off))
+            return false;
+        if (write_off + chunk > backing_size_)
+            backing_size_ = write_off + chunk;
+
+        header_dirty_ = true;
+        src += chunk;
+        cur += chunk;
+        remain -= chunk;
+    }
+    return true;
+}
+
+bool VhdxBlockImagePort::flush() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!is_open()) return false;
+    if (is_readonly()) return true;
+    if (!commit_header_locked()) return false;
+    return inner_->flush();
 }
 
 // =========================================================================

@@ -1,4 +1,5 @@
 #include "fat32_image.h"
+#include "../common/partition_container.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -217,16 +218,20 @@ void make_dot_entry(uint8_t *slot,
 
 Fat32Image::Fat32Image(const std::wstring &image_path, bool readonly)
     : image_path_(image_path), readonly_(readonly) {
-    const DWORD access = readonly_ ? GENERIC_READ : (GENERIC_READ | GENERIC_WRITE);
-    const DWORD share = FILE_SHARE_READ | (readonly_ ? FILE_SHARE_WRITE : 0);
-    HANDLE h = CreateFileW(image_path_.c_str(), access, share, nullptr,
-                           OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
-    if (h == INVALID_HANDLE_VALUE)
+    port_ = unionfs_backends::open_block_container(image_path_, readonly_);
+    if ((!port_ || !port_->is_open()) && !readonly_) {
+        port_ = unionfs_backends::open_block_container(image_path_, true);
+        readonly_ = true;
+    }
+    if (!port_ || !port_->is_open()) {
+        port_.reset();
         return;
-    file_handle_ = h;
+    }
+    if (port_->is_readonly()) {
+        readonly_ = true;
+    }
     if (!load_bpb()) {
-        CloseHandle(h);
-        file_handle_ = nullptr;
+        port_.reset();
         return;
     }
     loaded_ = true;
@@ -234,61 +239,31 @@ Fat32Image::Fat32Image(const std::wstring &image_path, bool readonly)
 
 Fat32Image::~Fat32Image() {
     std::lock_guard<std::mutex> lk(mu_);
-    if (file_handle_) {
+    if (port_) {
         if (loaded_ && !readonly_) {
             update_fsinfo();
-            FlushFileBuffers(static_cast<HANDLE>(file_handle_));
+            port_->flush();
         }
-        CloseHandle(static_cast<HANDLE>(file_handle_));
-        file_handle_ = nullptr;
+        port_.reset();
     }
 }
 
 bool Fat32Image::read_at(uint64_t offset, void *buf, size_t size) {
-    if (!file_handle_) return false;
+    if (!port_ || !port_->is_open()) return false;
     if (size == 0) return true;
-    HANDLE h = static_cast<HANDLE>(file_handle_);
-    LARGE_INTEGER li;
-    li.QuadPart = static_cast<LONGLONG>(offset);
-    if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN))
-        return false;
-    uint8_t *dst = static_cast<uint8_t *>(buf);
-    size_t done = 0;
-    while (done < size) {
-        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(size - done, 64u * 1024u * 1024u));
-        DWORD rd = 0;
-        if (!ReadFile(h, dst + done, chunk, &rd, nullptr) || rd == 0)
-            return false;
-        done += rd;
-    }
-    return true;
+    return port_->pread(buf, size, offset);
 }
 
 bool Fat32Image::write_at(uint64_t offset, const void *buf, size_t size) {
-    if (!file_handle_ || readonly_) return false;
+    if (!port_ || !port_->is_open() || readonly_) return false;
     if (size == 0) return true;
-    HANDLE h = static_cast<HANDLE>(file_handle_);
-    LARGE_INTEGER li;
-    li.QuadPart = static_cast<LONGLONG>(offset);
-    if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN))
-        return false;
-    const uint8_t *src = static_cast<const uint8_t *>(buf);
-    size_t done = 0;
-    while (done < size) {
-        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(size - done, 64u * 1024u * 1024u));
-        DWORD wr = 0;
-        if (!WriteFile(h, src + done, chunk, &wr, nullptr) || wr != chunk)
-            return false;
-        done += wr;
-    }
-    return true;
+    return port_->pwrite(buf, size, offset);
 }
 
 bool Fat32Image::load_bpb() {
-    LARGE_INTEGER fsz{};
-    if (!GetFileSizeEx(static_cast<HANDLE>(file_handle_), &fsz) || fsz.QuadPart < 512)
+    if (!port_ || port_->size() < 512)
         return false;
-    image_size_bytes_ = static_cast<uint64_t>(fsz.QuadPart);
+    image_size_bytes_ = port_->size();
 
     uint8_t bpb[512] = {};
     if (!read_at(0, bpb, sizeof(bpb)))
@@ -493,9 +468,9 @@ void Fat32Image::update_fsinfo() {
 
 void Fat32Image::flush() {
     std::lock_guard<std::mutex> lk(mu_);
-    if (loaded_ && !readonly_ && file_handle_) {
+    if (loaded_ && !readonly_ && port_) {
         update_fsinfo();
-        FlushFileBuffers(static_cast<HANDLE>(file_handle_));
+        port_->flush();
     }
 }
 

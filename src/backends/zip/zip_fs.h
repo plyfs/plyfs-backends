@@ -57,11 +57,17 @@ public:
     int unlink(const char *path) override;
     int rmdir(const char *path) override;
     int rename(const char *from, const char *to) override;
+    int truncate(const char *path, uint64_t size) override;
+    int ftruncate(void *fh, uint64_t size) override;
+    int flush(void *fh) override;
+    int fsync(void *fh, bool datasync) override;
+    int chmod(const char *path, uint32_t mode) override;
+    int utimens(const char *path, int64_t atime_ns, int64_t mtime_ns) override;
     int readlink(const char *path, std::string *target_out) override;
     int statfs(plyfs::PosixStatVfs *out) override;
     int access(const char *path, int mask) override;
 
-    bool is_readonly() const override { return true; }
+    bool is_readonly() const override { return !writable_; }
     std::string root_utf8() const override { return root_utf8_; }
     void configure_cache(const BackendCacheHints &hints) override;
 
@@ -71,6 +77,7 @@ private:
         uint64_t size = 0;
         uint64_t comp_size = 0;
         uint64_t lfh_offset = 0;
+        uint32_t crc32 = 0;
         int64_t atime_ns = 0;
         int64_t mtime_ns = 0;
         int64_t ctime_ns = 0;
@@ -79,6 +86,8 @@ private:
         uint16_t method = 0;
         bool is_dir = false;
         bool is_symlink = false;
+        bool staged = false;
+        std::vector<uint8_t> staged_data;
         std::map<std::string, size_t> children;
     };
 
@@ -94,6 +103,7 @@ private:
 
     struct OpenHandle {
         size_t node_idx = 0;
+        bool writeable = false;
     };
 
     bool load_archive();
@@ -102,6 +112,9 @@ private:
                             size_t dir_count,
                             int64_t default_mtime_ns);
     int resolve_node(const char *path, size_t *idx_out) const;
+    int resolve_parent(const char *path, size_t *parent_idx_out, std::string *leaf_out) const;
+    int materialize_node_locked(size_t node_idx);
+    int commit_archive_locked();
     int ensure_data_offset(size_t node_idx, uint64_t *data_offset_out);
     int read_node_range(size_t node_idx,
                         void *buf,
@@ -128,12 +141,17 @@ private:
     std::unique_ptr<BlockImagePort> port_;
     ZipFsOptions opts_{};
     std::string root_utf8_ = "zip://port";
+    std::string backing_utf8_path_;
     std::string error_;
     bool loaded_ = false;
+    bool writable_ = false;
+    bool archive_dirty_ = false;
     bool has_unsupported_methods_ = false;
+    size_t open_write_handles_ = 0;
     uint64_t next_ino_ = 2;
     uint64_t total_uncomp_bytes_ = 0;
 
+    mutable std::recursive_mutex fs_mu_;
     std::vector<Node> nodes_;
     std::deque<NodeRuntime> runtime_;
 

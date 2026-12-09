@@ -12,12 +12,19 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <limits>
 #include <utility>
 
@@ -55,6 +62,169 @@ inline uint32_t rd32_le(const uint8_t *p) noexcept {
            (static_cast<uint32_t>(p[1]) << 8) |
            (static_cast<uint32_t>(p[2]) << 16) |
            (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline void append_u16_le(std::vector<uint8_t> &v, uint16_t x) {
+    v.push_back(static_cast<uint8_t>(x & 0xFFu));
+    v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
+}
+
+inline void append_u32_le(std::vector<uint8_t> &v, uint32_t x) {
+    v.push_back(static_cast<uint8_t>(x & 0xFFu));
+    v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
+    v.push_back(static_cast<uint8_t>((x >> 16) & 0xFFu));
+    v.push_back(static_cast<uint8_t>((x >> 24) & 0xFFu));
+}
+
+inline void append_u64_le(std::vector<uint8_t> &v, uint64_t x) {
+    for (int i = 0; i < 8; ++i) {
+        v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xFFu));
+    }
+}
+
+inline int64_t current_wall_ns() noexcept {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+}
+
+inline void unix_ns_to_dos_datetime(int64_t unix_ns, uint16_t *dos_date_out, uint16_t *dos_time_out) noexcept {
+    std::time_t t = static_cast<std::time_t>(unix_ns / 1000000000LL);
+    if (t < 315532800) t = 315532800; // 1980-01-01
+    std::tm tm_utc{};
+#ifdef _WIN32
+    gmtime_s(&tm_utc, &t);
+#else
+    gmtime_r(&t, &tm_utc);
+#endif
+    int year = tm_utc.tm_year + 1900;
+    if (year < 1980) year = 1980;
+    if (year > 2107) year = 2107;
+    const uint16_t d = static_cast<uint16_t>(
+        ((year - 1980) << 9) | ((tm_utc.tm_mon + 1) << 5) | tm_utc.tm_mday);
+    const uint16_t tm_val = static_cast<uint16_t>(
+        (tm_utc.tm_hour << 11) | (tm_utc.tm_min << 5) | (tm_utc.tm_sec / 2));
+    *dos_date_out = d;
+    *dos_time_out = tm_val;
+}
+
+#ifdef _WIN32
+inline std::wstring utf8_to_wide_zip(const std::string &u8) {
+    if (u8.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, u8.data(), static_cast<int>(u8.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, u8.data(), static_cast<int>(u8.size()), out.data(), n);
+    return out;
+}
+#endif
+
+struct TempFileWriter {
+#ifdef _WIN32
+    HANDLE h = INVALID_HANDLE_VALUE;
+    std::wstring wpath;
+#else
+    int fd = -1;
+    std::string path;
+#endif
+    uint64_t offset = 0;
+
+    bool open_new(const std::string &utf8_path) {
+#ifdef _WIN32
+        wpath = utf8_to_wide_zip(utf8_path);
+        if (wpath.empty()) return false;
+        h = ::CreateFileW(wpath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                          FILE_ATTRIBUTE_NORMAL, nullptr);
+        return h != INVALID_HANDLE_VALUE;
+#else
+        path = utf8_path;
+        fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        return fd >= 0;
+#endif
+    }
+
+    bool write_all(const void *buf, size_t len) {
+        const auto *p = static_cast<const uint8_t *>(buf);
+        size_t done = 0;
+        while (done < len) {
+#ifdef _WIN32
+            const DWORD chunk = static_cast<DWORD>((std::min<size_t>)(len - done, 16u * 1024u * 1024u));
+            DWORD nw = 0;
+            if (!::WriteFile(h, p + done, chunk, &nw, nullptr) || nw == 0) return false;
+            done += nw;
+#else
+            const ssize_t nw = ::write(fd, p + done, len - done);
+            if (nw < 0 && errno == EINTR) continue;
+            if (nw <= 0) return false;
+            done += static_cast<size_t>(nw);
+#endif
+        }
+        offset += len;
+        return true;
+    }
+
+    bool flush_and_close() {
+#ifdef _WIN32
+        if (h == INVALID_HANDLE_VALUE) return false;
+        const BOOL ok = ::FlushFileBuffers(h);
+        ::CloseHandle(h);
+        h = INVALID_HANDLE_VALUE;
+        return ok != FALSE;
+#else
+        if (fd < 0) return false;
+        const int rc = ::fsync(fd);
+        ::close(fd);
+        fd = -1;
+        return rc == 0;
+#endif
+    }
+
+    void abort_and_remove() {
+#ifdef _WIN32
+        if (h != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(h);
+            h = INVALID_HANDLE_VALUE;
+        }
+        if (!wpath.empty()) ::DeleteFileW(wpath.c_str());
+#else
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+        if (!path.empty()) ::unlink(path.c_str());
+#endif
+    }
+
+    ~TempFileWriter() {
+#ifdef _WIN32
+        if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+#else
+        if (fd >= 0) ::close(fd);
+#endif
+    }
+};
+
+inline bool deflate_raw_buffer(const std::vector<uint8_t> &in, std::vector<uint8_t> *out) {
+    out->clear();
+    if (in.empty()) return true;
+    z_stream zs{};
+    if (::deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+        return false;
+    }
+    const uLong bound = ::deflateBound(&zs, static_cast<uLong>(in.size()));
+    out->resize(static_cast<size_t>(bound) + 64u);
+    zs.next_in = const_cast<Bytef *>(in.data());
+    zs.avail_in = static_cast<uInt>(in.size());
+    zs.next_out = out->data();
+    zs.avail_out = static_cast<uInt>(out->size());
+    const int zrc = ::deflate(&zs, Z_FINISH);
+    const size_t total = static_cast<size_t>(zs.total_out);
+    ::deflateEnd(&zs);
+    if (zrc != Z_STREAM_END) {
+        out->clear();
+        return false;
+    }
+    out->resize(total);
+    return true;
 }
 
 inline uint64_t rd64_le(const uint8_t *p) noexcept {
@@ -262,10 +432,18 @@ ZipFs::ZipFs(std::unique_ptr<BlockImagePort> port, ZipFsOptions opts)
     : port_(std::move(port)),
       opts_(opts),
       small_entry_lru_(8192u) {
+    if (auto *fp = dynamic_cast<FileBlockImagePort *>(port_.get())) {
+        if (!fp->is_readonly() && !fp->utf8_path().empty()) {
+            writable_ = true;
+            backing_utf8_path_ = fp->utf8_path();
+            root_utf8_ = backing_utf8_path_;
+        }
+    }
+
     Node root;
     root.ino = 1;
     root.is_dir = true;
-    root.mode = kUnixIfDir | 0555u;
+    root.mode = kUnixIfDir | (writable_ ? 0755u : 0555u);
     nodes_.push_back(std::move(root));
 
     if (port_ && port_->is_open()) {
@@ -273,10 +451,24 @@ ZipFs::ZipFs(std::unique_ptr<BlockImagePort> port, ZipFsOptions opts)
     } else {
         error_ = "ZIP source port is not open";
     }
+    if (writable_ && loaded_) {
+        for (auto &n : nodes_) {
+            if (n.is_dir) {
+                n.mode = kUnixIfDir | ((n.mode & 0777u) | 0700u);
+            } else if (!n.is_symlink) {
+                n.mode = kUnixIfReg | ((n.mode & 0777u) | 0600u);
+            }
+        }
+    }
     runtime_.resize(nodes_.size());
 }
 
-ZipFs::~ZipFs() = default;
+ZipFs::~ZipFs() {
+    std::lock_guard<std::recursive_mutex> lk(fs_mu_);
+    if (writable_ && loaded_ && archive_dirty_) {
+        (void)commit_archive_locked();
+    }
+}
 
 bool ZipFs::is_supported_method(uint16_t method) const noexcept {
     if (method == kMethodStore || method == kMethodDeflate) return true;
@@ -423,6 +615,7 @@ bool ZipFs::load_archive() {
         const uint16_t method = rd16_le(rec + 10u);
         const uint16_t mod_time = rd16_le(rec + 12u);
         const uint16_t mod_date = rd16_le(rec + 14u);
+        const uint32_t entry_crc32 = rd32_le(rec + 16u);
         uint64_t comp_size = rd32_le(rec + 20u);
         uint64_t uncomp_size = rd32_le(rec + 24u);
         const uint16_t name_len = rd16_le(rec + 28u);
@@ -563,6 +756,7 @@ bool ZipFs::load_archive() {
                         en.size = uncomp_size;
                         en.comp_size = comp_size;
                         en.lfh_offset = lfh_offset;
+                        en.crc32 = entry_crc32;
                         en.mtime_ns = mtime_ns;
                         en.atime_ns = atime_ns;
                         en.ctime_ns = ctime_ns;
@@ -581,6 +775,7 @@ bool ZipFs::load_archive() {
                     node.size = is_dir ? 0u : uncomp_size;
                     node.comp_size = is_dir ? 0u : comp_size;
                     node.lfh_offset = lfh_offset;
+                    node.crc32 = is_dir ? 0u : entry_crc32;
                     node.mtime_ns = mtime_ns;
                     node.atime_ns = atime_ns;
                     node.ctime_ns = ctime_ns;
@@ -642,6 +837,7 @@ int ZipFs::resolve_node(const char *path, size_t *idx_out) const {
 }
 
 int ZipFs::stat(const char *path, plyfs::PosixStat *out) {
+    std::lock_guard<std::recursive_mutex> lk(fs_mu_);
     size_t idx = 0;
     const int rc = resolve_node(path, &idx);
     if (rc != 0) return rc;
@@ -665,6 +861,7 @@ int ZipFs::stat(const char *path, plyfs::PosixStat *out) {
 int ZipFs::readdir(const char *path, std::vector<plyfs::PosixDirEntry> *out) {
     if (!out) return EINVAL;
     out->clear();
+    std::lock_guard<std::recursive_mutex> lk(fs_mu_);
     size_t idx = 0;
     const int rc = resolve_node(path, &idx);
     if (rc != 0) return rc;
@@ -691,21 +888,36 @@ int ZipFs::readdir(const char *path, std::vector<plyfs::PosixDirEntry> *out) {
 int ZipFs::open(const char *path, bool writeable, void **fh_out) {
     if (!fh_out) return EINVAL;
     *fh_out = nullptr;
-    if (writeable) return EROFS;
+    if (writeable && !writable_) return EROFS;
+    std::lock_guard<std::recursive_mutex> lk(fs_mu_);
     size_t idx = 0;
     const int rc = resolve_node(path, &idx);
     if (rc != 0) return rc;
     if (nodes_[idx].is_dir) return EISDIR;
-    if ((nodes_[idx].flags & kFlagEncrypted) != 0) return EACCES;
-    if (!is_supported_method(nodes_[idx].method)) return ENOTSUP;
+    if (!nodes_[idx].staged) {
+        if ((nodes_[idx].flags & kFlagEncrypted) != 0) return EACCES;
+        if (!is_supported_method(nodes_[idx].method)) return ENOTSUP;
+    }
     auto h = std::make_unique<OpenHandle>();
     h->node_idx = idx;
+    h->writeable = writeable;
+    if (writeable) ++open_write_handles_;
     *fh_out = h.release();
     return 0;
 }
 
 int ZipFs::close(void *fh) {
-    delete static_cast<OpenHandle *>(fh);
+    if (!fh) return 0;
+    auto *h = static_cast<OpenHandle *>(fh);
+    const bool was_writable = h->writeable;
+    delete h;
+    if (was_writable) {
+        std::lock_guard<std::recursive_mutex> lk(fs_mu_);
+        if (open_write_handles_ > 0) --open_write_handles_;
+        if (writable_ && archive_dirty_ && open_write_handles_ == 0) {
+            return commit_archive_locked();
+        }
+    }
     return 0;
 }
 
@@ -939,9 +1151,18 @@ int ZipFs::read_node_range(size_t node_idx,
                            uint64_t offset,
                            size_t *bytes_read_out) {
     if (bytes_read_out) *bytes_read_out = 0;
+    std::lock_guard<std::recursive_mutex> lk(fs_mu_);
     if (node_idx >= nodes_.size()) return EBADF;
     const Node &n = nodes_[node_idx];
     if (n.is_dir) return EISDIR;
+    if (n.staged) {
+        if (offset >= n.staged_data.size() || size == 0) return 0;
+        if (!buf) return EINVAL;
+        const size_t want = static_cast<size_t>((std::min<uint64_t>)(n.staged_data.size() - offset, size));
+        std::memcpy(buf, n.staged_data.data() + offset, want);
+        if (bytes_read_out) *bytes_read_out = want;
+        return 0;
+    }
     if ((n.flags & kFlagEncrypted) != 0) return EACCES;
     if (!is_supported_method(n.method)) return ENOTSUP;
     if (offset >= n.size || size == 0) return 0;
@@ -1064,34 +1285,656 @@ int ZipFs::readlink(const char *path, std::string *target_out) {
 
 int ZipFs::statfs(plyfs::PosixStatVfs *out) {
     if (!out) return EINVAL;
+    std::lock_guard<std::recursive_mutex> lk(fs_mu_);
     *out = plyfs::PosixStatVfs{};
     out->bsize = 4096;
     out->frsize = 4096;
-    out->blocks = (total_uncomp_bytes_ + 4095ULL) / 4096ULL;
-    out->bfree = 0;
-    out->bavail = 0;
-    out->files = nodes_.size();
-    out->ffree = 0;
-    out->favail = 0;
+    const uint64_t used_blocks = (total_uncomp_bytes_ + 4095ULL) / 4096ULL;
+    if (writable_) {
+        constexpr uint64_t kFreeBlocks = 262144ULL; // 1 GiB advertised free space for Explorer/OS copies
+        out->blocks = used_blocks + kFreeBlocks;
+        out->bfree = kFreeBlocks;
+        out->bavail = kFreeBlocks;
+        out->files = nodes_.size() + 65536ULL;
+        out->ffree = 65536ULL;
+        out->favail = 65536ULL;
+    } else {
+        out->blocks = used_blocks;
+        out->bfree = 0;
+        out->bavail = 0;
+        out->files = nodes_.size();
+        out->ffree = 0;
+        out->favail = 0;
+    }
     out->namemax = 255;
     return 0;
 }
 
 int ZipFs::access(const char *path, int mask) {
+    std::lock_guard<std::recursive_mutex> lk(fs_mu_);
     size_t idx = 0;
     const int rc = resolve_node(path, &idx);
     if (rc != 0) return rc;
     // W_OK == 2 on POSIX and Windows (PLYFS_W_OK)
-    if ((mask & 2) != 0) return EROFS;
+    if ((mask & 2) != 0 && !writable_) return EROFS;
     return 0;
 }
 
-int ZipFs::create(const char *, uint32_t, void **) { return EROFS; }
-int ZipFs::write(void *, const void *, size_t, uint64_t, size_t *) { return EROFS; }
-int ZipFs::mkdir(const char *, uint32_t) { return EROFS; }
-int ZipFs::unlink(const char *) { return EROFS; }
-int ZipFs::rmdir(const char *) { return EROFS; }
-int ZipFs::rename(const char *, const char *) { return EROFS; }
+int ZipFs::resolve_parent(const char *path, size_t *parent_idx_out, std::string *leaf_out) const {
+    if (!loaded_) return EIO;
+    if (!path || !parent_idx_out || !leaf_out) return EINVAL;
+    std::string norm;
+    if (!plyfs::sanitize_relative_vfs_path(path, &norm, /*enforce_windows_rules=*/false)) {
+        return EINVAL;
+    }
+    if (norm.empty()) return EINVAL;
+    const size_t slash = norm.rfind('/');
+    if (slash == std::string::npos) {
+        *parent_idx_out = 0;
+        *leaf_out = std::move(norm);
+        return 0;
+    }
+    const std::string parent_path = norm.substr(0, slash);
+    size_t pidx = 0;
+    const int rc = resolve_node(parent_path.c_str(), &pidx);
+    if (rc != 0) return rc;
+    if (!nodes_[pidx].is_dir) return ENOTDIR;
+    *parent_idx_out = pidx;
+    *leaf_out = norm.substr(slash + 1u);
+    return leaf_out->empty() ? EINVAL : 0;
+}
+
+int ZipFs::materialize_node_locked(size_t node_idx) {
+    if (node_idx >= nodes_.size()) return EBADF;
+    Node &n = nodes_[node_idx];
+    if (n.is_dir) return EISDIR;
+    if (n.staged) return 0;
+    if ((n.flags & kFlagEncrypted) != 0) return EACCES;
+    if (!is_supported_method(n.method)) return ENOTSUP;
+    std::vector<uint8_t> data;
+    if (n.size > 0) {
+        if (n.size > 512ULL * 1024ULL * 1024ULL) return EFBIG;
+        data.resize(static_cast<size_t>(n.size));
+        size_t got = 0;
+        const int rc = read_node_range(node_idx, data.data(), data.size(), 0, &got);
+        if (rc != 0) return rc;
+        data.resize(got);
+    }
+    n.staged_data = std::move(data);
+    n.size = n.staged_data.size();
+    n.staged = true;
+    return 0;
+}
+
+int ZipFs::create(const char *path, uint32_t mode, void **fh_out) {
+    if (!writable_) return EROFS;
+    if (!fh_out) return EINVAL;
+    *fh_out = nullptr;
+    std::lock_guard<std::recursive_mutex> lk(fs_mu_);
+    size_t pidx = 0;
+    std::string leaf;
+    const int prc = resolve_parent(path, &pidx, &leaf);
+    if (prc != 0) return prc;
+
+    const int64_t now_ns = current_wall_ns();
+    auto it = nodes_[pidx].children.find(leaf);
+    size_t idx = 0;
+    if (it != nodes_[pidx].children.end()) {
+        idx = it->second;
+        if (nodes_[idx].is_dir) return EISDIR;
+        nodes_[idx].staged = true;
+        nodes_[idx].staged_data.clear();
+        nodes_[idx].size = 0;
+        nodes_[idx].mtime_ns = now_ns;
+        nodes_[idx].ctime_ns = now_ns;
+    } else {
+        if (nodes_.size() >= kMaxZipEntries) return ENOSPC;
+        Node node;
+        node.ino = next_ino_++;
+        node.mode = kUnixIfReg | ((mode & 0777u) ? (mode & 0777u) : 0644u);
+        node.atime_ns = now_ns;
+        node.mtime_ns = now_ns;
+        node.ctime_ns = now_ns;
+        node.staged = true;
+        idx = nodes_.size();
+        nodes_.push_back(std::move(node));
+        runtime_.emplace_back();
+        nodes_[pidx].children.emplace(leaf, idx);
+        nodes_[pidx].mtime_ns = now_ns;
+    }
+    archive_dirty_ = true;
+    auto h = std::make_unique<OpenHandle>();
+    h->node_idx = idx;
+    h->writeable = true;
+    ++open_write_handles_;
+    *fh_out = h.release();
+    return 0;
+}
+
+int ZipFs::write(void *fh, const void *buf, size_t size, uint64_t offset, size_t *bytes_written) {
+    if (bytes_written) *bytes_written = 0;
+    if (!writable_) return EROFS;
+    if (!fh) return EBADF;
+    auto *h = static_cast<OpenHandle *>(fh);
+    if (!h->writeable) return EBADF;
+    if (size == 0) return 0;
+    if (!buf) return EINVAL;
+
+    std::lock_guard<std::recursive_mutex> lk(fs_mu_);
+    const int mrc = materialize_node_locked(h->node_idx);
+    if (mrc != 0) return mrc;
+
+    Node &n = nodes_[h->node_idx];
+    if (offset > 512ULL * 1024ULL * 1024ULL || size > (512ULL * 1024ULL * 1024ULL) - offset) {
+        return EFBIG;
+    }
+    const size_t end_pos = static_cast<size_t>(offset + size);
+    if (end_pos > n.staged_data.size()) {
+        n.staged_data.resize(end_pos, 0u);
+    }
+    std::memcpy(n.staged_data.data() + offset, buf, size);
+    n.size = n.staged_data.size();
+    const int64_t now_ns = current_wall_ns();
+    n.mtime_ns = now_ns;
+    n.ctime_ns = now_ns;
+    archive_dirty_ = true;
+    if (bytes_written) *bytes_written = size;
+    return 0;
+}
+
+int ZipFs::truncate(const char *path, uint64_t size) {
+    if (!writable_) return EROFS;
+    std::lock_guard<std::recursive_mutex> lk(fs_mu_);
+    size_t idx = 0;
+    const int rc = resolve_node(path, &idx);
+    if (rc != 0) return rc;
+    if (nodes_[idx].is_dir) return EISDIR;
+    if (size > 512ULL * 1024ULL * 1024ULL) return EFBIG;
+    const int mrc = materialize_node_locked(idx);
+    if (mrc != 0) return mrc;
+    Node &n = nodes_[idx];
+    n.staged_data.resize(static_cast<size_t>(size), 0u);
+    n.size = size;
+    const int64_t now_ns = current_wall_ns();
+    n.mtime_ns = now_ns;
+    n.ctime_ns = now_ns;
+    archive_dirty_ = true;
+    return (open_write_handles_ == 0) ? commit_archive_locked() : 0;
+}
+
+int ZipFs::ftruncate(void *fh, uint64_t size) {
+    if (!writable_) return EROFS;
+    if (!fh) return EBADF;
+    auto *h = static_cast<OpenHandle *>(fh);
+    if (!h->writeable) return EBADF;
+    if (size > 512ULL * 1024ULL * 1024ULL) return EFBIG;
+    std::lock_guard<std::recursive_mutex> lk(fs_mu_);
+    const int mrc = materialize_node_locked(h->node_idx);
+    if (mrc != 0) return mrc;
+    Node &n = nodes_[h->node_idx];
+    n.staged_data.resize(static_cast<size_t>(size), 0u);
+    n.size = size;
+    const int64_t now_ns = current_wall_ns();
+    n.mtime_ns = now_ns;
+    n.ctime_ns = now_ns;
+    archive_dirty_ = true;
+    return 0;
+}
+
+int ZipFs::flush(void *fh) {
+    (void)fh;
+    if (!writable_) return 0;
+    std::lock_guard<std::recursive_mutex> lk(fs_mu_);
+    return archive_dirty_ ? commit_archive_locked() : 0;
+}
+
+int ZipFs::fsync(void *fh, bool datasync) {
+    (void)fh;
+    (void)datasync;
+    if (!writable_) return 0;
+    std::lock_guard<std::recursive_mutex> lk(fs_mu_);
+    return archive_dirty_ ? commit_archive_locked() : 0;
+}
+
+int ZipFs::chmod(const char *path, uint32_t mode) {
+    if (!writable_) return EROFS;
+    std::lock_guard<std::recursive_mutex> lk(fs_mu_);
+    size_t idx = 0;
+    const int rc = resolve_node(path, &idx);
+    if (rc != 0) return rc;
+    Node &n = nodes_[idx];
+    n.mode = (n.mode & kUnixFileTypeMask) | (mode & 0777u);
+    n.ctime_ns = current_wall_ns();
+    archive_dirty_ = true;
+    return (open_write_handles_ == 0) ? commit_archive_locked() : 0;
+}
+
+int ZipFs::utimens(const char *path, int64_t atime_ns, int64_t mtime_ns) {
+    if (!writable_) return EROFS;
+    std::lock_guard<std::recursive_mutex> lk(fs_mu_);
+    size_t idx = 0;
+    const int rc = resolve_node(path, &idx);
+    if (rc != 0) return rc;
+    Node &n = nodes_[idx];
+    if (atime_ns > 0) n.atime_ns = atime_ns;
+    if (mtime_ns > 0) n.mtime_ns = mtime_ns;
+    n.ctime_ns = current_wall_ns();
+    archive_dirty_ = true;
+    return (open_write_handles_ == 0) ? commit_archive_locked() : 0;
+}
+
+int ZipFs::mkdir(const char *path, uint32_t mode) {
+    if (!writable_) return EROFS;
+    std::lock_guard<std::recursive_mutex> lk(fs_mu_);
+    size_t pidx = 0;
+    std::string leaf;
+    const int prc = resolve_parent(path, &pidx, &leaf);
+    if (prc != 0) return prc;
+    if (nodes_[pidx].children.count(leaf) != 0) return EEXIST;
+    if (nodes_.size() >= kMaxZipEntries) return ENOSPC;
+
+    const int64_t now_ns = current_wall_ns();
+    Node dir;
+    dir.ino = next_ino_++;
+    dir.is_dir = true;
+    dir.mode = kUnixIfDir | ((mode & 0777u) ? (mode & 0777u) : 0755u);
+    dir.atime_ns = now_ns;
+    dir.mtime_ns = now_ns;
+    dir.ctime_ns = now_ns;
+    const size_t idx = nodes_.size();
+    nodes_.push_back(std::move(dir));
+    runtime_.emplace_back();
+    nodes_[pidx].children.emplace(leaf, idx);
+    nodes_[pidx].mtime_ns = now_ns;
+    archive_dirty_ = true;
+    return (open_write_handles_ == 0) ? commit_archive_locked() : 0;
+}
+
+int ZipFs::unlink(const char *path) {
+    if (!writable_) return EROFS;
+    std::lock_guard<std::recursive_mutex> lk(fs_mu_);
+    size_t pidx = 0;
+    std::string leaf;
+    const int prc = resolve_parent(path, &pidx, &leaf);
+    if (prc != 0) return prc;
+    auto it = nodes_[pidx].children.find(leaf);
+    if (it == nodes_[pidx].children.end()) return ENOENT;
+    if (nodes_[it->second].is_dir) return EISDIR;
+    nodes_[pidx].children.erase(it);
+    nodes_[pidx].mtime_ns = current_wall_ns();
+    archive_dirty_ = true;
+    return (open_write_handles_ == 0) ? commit_archive_locked() : 0;
+}
+
+int ZipFs::rmdir(const char *path) {
+    if (!writable_) return EROFS;
+    std::lock_guard<std::recursive_mutex> lk(fs_mu_);
+    size_t pidx = 0;
+    std::string leaf;
+    const int prc = resolve_parent(path, &pidx, &leaf);
+    if (prc != 0) return prc;
+    auto it = nodes_[pidx].children.find(leaf);
+    if (it == nodes_[pidx].children.end()) return ENOENT;
+    const size_t idx = it->second;
+    if (!nodes_[idx].is_dir) return ENOTDIR;
+    if (!nodes_[idx].children.empty()) return ENOTEMPTY;
+    nodes_[pidx].children.erase(it);
+    nodes_[pidx].mtime_ns = current_wall_ns();
+    archive_dirty_ = true;
+    return (open_write_handles_ == 0) ? commit_archive_locked() : 0;
+}
+
+int ZipFs::rename(const char *from, const char *to) {
+    if (!writable_) return EROFS;
+    std::lock_guard<std::recursive_mutex> lk(fs_mu_);
+    size_t from_pidx = 0, to_pidx = 0;
+    std::string from_leaf, to_leaf;
+    int rc = resolve_parent(from, &from_pidx, &from_leaf);
+    if (rc != 0) return rc;
+    rc = resolve_parent(to, &to_pidx, &to_leaf);
+    if (rc != 0) return rc;
+
+    auto fit = nodes_[from_pidx].children.find(from_leaf);
+    if (fit == nodes_[from_pidx].children.end()) return ENOENT;
+    const size_t moved_idx = fit->second;
+    if (from_pidx == to_pidx && from_leaf == to_leaf) return 0;
+
+    auto tit = nodes_[to_pidx].children.find(to_leaf);
+    if (tit != nodes_[to_pidx].children.end()) {
+        const size_t dst_idx = tit->second;
+        if (nodes_[moved_idx].is_dir && !nodes_[dst_idx].is_dir) return ENOTDIR;
+        if (!nodes_[moved_idx].is_dir && nodes_[dst_idx].is_dir) return EISDIR;
+        if (nodes_[dst_idx].is_dir && !nodes_[dst_idx].children.empty()) return ENOTEMPTY;
+        nodes_[to_pidx].children.erase(tit);
+    }
+
+    nodes_[from_pidx].children.erase(fit);
+    nodes_[to_pidx].children.emplace(to_leaf, moved_idx);
+    const int64_t now_ns = current_wall_ns();
+    nodes_[from_pidx].mtime_ns = now_ns;
+    nodes_[to_pidx].mtime_ns = now_ns;
+    archive_dirty_ = true;
+    return (open_write_handles_ == 0) ? commit_archive_locked() : 0;
+}
+
+int ZipFs::commit_archive_locked() {
+    if (!writable_ || !archive_dirty_ || backing_utf8_path_.empty()) return 0;
+
+    struct LiveEntry {
+        size_t node_idx = 0;
+        std::string zip_name;
+    };
+    std::vector<LiveEntry> entries;
+    auto collect = [&](auto &self, size_t dir_idx, const std::string &prefix) -> void {
+        for (const auto &kv : nodes_[dir_idx].children) {
+            const size_t cidx = kv.second;
+            const std::string rel = prefix.empty() ? kv.first : (prefix + "/" + kv.first);
+            if (nodes_[cidx].is_dir) {
+                entries.push_back({cidx, rel + "/"});
+                self(self, cidx, rel);
+            } else {
+                entries.push_back({cidx, rel});
+            }
+        }
+    };
+    collect(collect, 0u, "");
+
+    static std::atomic<uint64_t> g_tmp_seq{1};
+    const uint64_t seq = g_tmp_seq.fetch_add(1ULL, std::memory_order_relaxed);
+    const std::string tmp_path = backing_utf8_path_ + ".plyfs-tmp." + std::to_string(seq);
+
+    TempFileWriter tw;
+    if (!tw.open_new(tmp_path)) return EIO;
+
+    struct WrittenRec {
+        size_t node_idx = 0;
+        std::string zip_name;
+        uint64_t lfh_offset = 0;
+        uint64_t comp_size = 0;
+        uint64_t uncomp_size = 0;
+        uint32_t crc32 = 0;
+        uint32_t mode = 0;
+        int64_t mtime_ns = 0;
+        uint16_t method = 0;
+        uint16_t flags = 0;
+        uint16_t dos_date = 0;
+        uint16_t dos_time = 0;
+    };
+    std::vector<WrittenRec> cd_recs;
+    cd_recs.reserve(entries.size());
+
+    std::vector<uint8_t> copy_buf(65536u);
+    uint64_t new_total_uncomp = 0;
+
+    for (const auto &e : entries) {
+        const Node &n = nodes_[e.node_idx];
+        WrittenRec wr{};
+        wr.node_idx = e.node_idx;
+        wr.zip_name = e.zip_name;
+        wr.lfh_offset = tw.offset;
+        wr.mode = n.mode;
+        wr.mtime_ns = n.mtime_ns ? n.mtime_ns : current_wall_ns();
+        unix_ns_to_dos_datetime(wr.mtime_ns, &wr.dos_date, &wr.dos_time);
+        wr.flags = kFlagUtf8;
+
+        std::vector<uint8_t> payload_buf;
+        uint64_t passthrough_src_off = 0;
+        bool use_passthrough = false;
+
+        if (n.is_dir) {
+            wr.method = kMethodStore;
+            wr.crc32 = 0;
+            wr.comp_size = 0;
+            wr.uncomp_size = 0;
+        } else if (n.staged) {
+            wr.uncomp_size = n.staged_data.size();
+            wr.crc32 = n.staged_data.empty()
+                ? 0u
+                : static_cast<uint32_t>(::crc32(0L, n.staged_data.data(),
+                                                static_cast<uInt>(n.staged_data.size())));
+            std::vector<uint8_t> deflated;
+            if (!n.staged_data.empty() && deflate_raw_buffer(n.staged_data, &deflated) &&
+                deflated.size() < n.staged_data.size()) {
+                wr.method = kMethodDeflate;
+                payload_buf = std::move(deflated);
+            } else {
+                wr.method = kMethodStore;
+                payload_buf = n.staged_data;
+            }
+            wr.comp_size = payload_buf.size();
+        } else {
+            // Zero-recompression passthrough of untouched entry directly from existing port_
+            uint64_t doff = 0;
+            if (ensure_data_offset(e.node_idx, &doff) != 0) {
+                tw.abort_and_remove();
+                return EIO;
+            }
+            wr.method = n.method;
+            wr.flags = static_cast<uint16_t>((n.flags & ~0x0008u) | kFlagUtf8);
+            wr.crc32 = n.crc32;
+            wr.comp_size = n.comp_size;
+            wr.uncomp_size = n.size;
+            passthrough_src_off = doff;
+            use_passthrough = true;
+        }
+        new_total_uncomp += wr.uncomp_size;
+
+        // Build Local File Header (+ 0x5455 UTC mtime extra + optional ZIP64 extra)
+        const bool need_z64_sizes = (wr.comp_size >= 0xFFFFFFFFULL || wr.uncomp_size >= 0xFFFFFFFFULL);
+        std::vector<uint8_t> extra;
+        if (need_z64_sizes) {
+            append_u16_le(extra, 0x0001u);
+            append_u16_le(extra, 16u);
+            append_u64_le(extra, wr.uncomp_size);
+            append_u64_le(extra, wr.comp_size);
+        }
+        const uint32_t unix_sec = static_cast<uint32_t>(
+            (wr.mtime_ns > 0) ? (wr.mtime_ns / 1000000000LL) : 0LL);
+        append_u16_le(extra, 0x5455u);
+        append_u16_le(extra, 5u);
+        extra.push_back(0x01u);
+        append_u32_le(extra, unix_sec);
+
+        const uint16_t ver_needed = (need_z64_sizes) ? 45u : (wr.method == kMethodZstd ? 63u : 20u);
+        std::vector<uint8_t> lfh;
+        lfh.reserve(30u + wr.zip_name.size() + extra.size());
+        append_u32_le(lfh, kZipLfhSig);
+        append_u16_le(lfh, ver_needed);
+        append_u16_le(lfh, wr.flags);
+        append_u16_le(lfh, wr.method);
+        append_u16_le(lfh, wr.dos_time);
+        append_u16_le(lfh, wr.dos_date);
+        append_u32_le(lfh, wr.crc32);
+        append_u32_le(lfh, need_z64_sizes ? 0xFFFFFFFFu : static_cast<uint32_t>(wr.comp_size));
+        append_u32_le(lfh, need_z64_sizes ? 0xFFFFFFFFu : static_cast<uint32_t>(wr.uncomp_size));
+        append_u16_le(lfh, static_cast<uint16_t>(wr.zip_name.size()));
+        append_u16_le(lfh, static_cast<uint16_t>(extra.size()));
+        lfh.insert(lfh.end(), wr.zip_name.begin(), wr.zip_name.end());
+        lfh.insert(lfh.end(), extra.begin(), extra.end());
+
+        if (!tw.write_all(lfh.data(), lfh.size())) {
+            tw.abort_and_remove();
+            return EIO;
+        }
+        if (use_passthrough) {
+            uint64_t rem = wr.comp_size;
+            uint64_t src_pos = passthrough_src_off;
+            while (rem > 0) {
+                const size_t chunk = static_cast<size_t>((std::min<uint64_t>)(copy_buf.size(), rem));
+                if (!port_->pread(copy_buf.data(), chunk, src_pos) ||
+                    !tw.write_all(copy_buf.data(), chunk)) {
+                    tw.abort_and_remove();
+                    return EIO;
+                }
+                src_pos += chunk;
+                rem -= chunk;
+            }
+        } else if (!payload_buf.empty()) {
+            if (!tw.write_all(payload_buf.data(), payload_buf.size())) {
+                tw.abort_and_remove();
+                return EIO;
+            }
+        }
+        cd_recs.push_back(std::move(wr));
+    }
+
+    // Write Central Directory
+    const uint64_t cd_offset = tw.offset;
+    for (const auto &wr : cd_recs) {
+        const bool need_z64_u = wr.uncomp_size >= 0xFFFFFFFFULL;
+        const bool need_z64_c = wr.comp_size >= 0xFFFFFFFFULL;
+        const bool need_z64_o = wr.lfh_offset >= 0xFFFFFFFFULL;
+        std::vector<uint8_t> extra;
+        if (need_z64_u || need_z64_c || need_z64_o) {
+            std::vector<uint8_t> z64;
+            if (need_z64_u) append_u64_le(z64, wr.uncomp_size);
+            if (need_z64_c) append_u64_le(z64, wr.comp_size);
+            if (need_z64_o) append_u64_le(z64, wr.lfh_offset);
+            append_u16_le(extra, 0x0001u);
+            append_u16_le(extra, static_cast<uint16_t>(z64.size()));
+            extra.insert(extra.end(), z64.begin(), z64.end());
+        }
+        const uint32_t unix_sec = static_cast<uint32_t>(
+            (wr.mtime_ns > 0) ? (wr.mtime_ns / 1000000000LL) : 0LL);
+        append_u16_le(extra, 0x5455u);
+        append_u16_le(extra, 5u);
+        extra.push_back(0x01u);
+        append_u32_le(extra, unix_sec);
+
+        const uint16_t ver_needed = (need_z64_u || need_z64_c || need_z64_o) ? 45u
+                                  : (wr.method == kMethodZstd ? 63u : 20u);
+        const uint16_t ver_made = static_cast<uint16_t>((3u << 8) | ver_needed); // Unix + version
+        const uint32_t ext_attr = (wr.mode << 16) | (nodes_[wr.node_idx].is_dir ? 0x10u : 0u);
+
+        std::vector<uint8_t> cd;
+        cd.reserve(46u + wr.zip_name.size() + extra.size());
+        append_u32_le(cd, kZipCdSig);
+        append_u16_le(cd, ver_made);
+        append_u16_le(cd, ver_needed);
+        append_u16_le(cd, wr.flags);
+        append_u16_le(cd, wr.method);
+        append_u16_le(cd, wr.dos_time);
+        append_u16_le(cd, wr.dos_date);
+        append_u32_le(cd, wr.crc32);
+        append_u32_le(cd, need_z64_c ? 0xFFFFFFFFu : static_cast<uint32_t>(wr.comp_size));
+        append_u32_le(cd, need_z64_u ? 0xFFFFFFFFu : static_cast<uint32_t>(wr.uncomp_size));
+        append_u16_le(cd, static_cast<uint16_t>(wr.zip_name.size()));
+        append_u16_le(cd, static_cast<uint16_t>(extra.size()));
+        append_u16_le(cd, 0u); // comment len
+        append_u16_le(cd, 0u); // disk start
+        append_u16_le(cd, 0u); // internal attr
+        append_u32_le(cd, ext_attr);
+        append_u32_le(cd, need_z64_o ? 0xFFFFFFFFu : static_cast<uint32_t>(wr.lfh_offset));
+        cd.insert(cd.end(), wr.zip_name.begin(), wr.zip_name.end());
+        cd.insert(cd.end(), extra.begin(), extra.end());
+
+        if (!tw.write_all(cd.data(), cd.size())) {
+            tw.abort_and_remove();
+            return EIO;
+        }
+    }
+    const uint64_t cd_size = tw.offset - cd_offset;
+    const uint64_t n_entries = cd_recs.size();
+    const bool need_z64_eocd = (n_entries >= 0xFFFFu || cd_size >= 0xFFFFFFFFULL || cd_offset >= 0xFFFFFFFFULL);
+
+    if (need_z64_eocd) {
+        const uint64_t z64_eocd_off = tw.offset;
+        std::vector<uint8_t> z64_eocd;
+        append_u32_le(z64_eocd, kZip64EocdSig);
+        append_u64_le(z64_eocd, 44ULL);
+        append_u16_le(z64_eocd, static_cast<uint16_t>((3u << 8) | 45u));
+        append_u16_le(z64_eocd, 45u);
+        append_u32_le(z64_eocd, 0u);
+        append_u32_le(z64_eocd, 0u);
+        append_u64_le(z64_eocd, n_entries);
+        append_u64_le(z64_eocd, n_entries);
+        append_u64_le(z64_eocd, cd_size);
+        append_u64_le(z64_eocd, cd_offset);
+        if (!tw.write_all(z64_eocd.data(), z64_eocd.size())) {
+            tw.abort_and_remove();
+            return EIO;
+        }
+        std::vector<uint8_t> loc;
+        append_u32_le(loc, kZip64LocatorSig);
+        append_u32_le(loc, 0u);
+        append_u64_le(loc, z64_eocd_off);
+        append_u32_le(loc, 1u);
+        if (!tw.write_all(loc.data(), loc.size())) {
+            tw.abort_and_remove();
+            return EIO;
+        }
+    }
+
+    std::vector<uint8_t> eocd;
+    append_u32_le(eocd, kZipEocdSig);
+    append_u16_le(eocd, 0u);
+    append_u16_le(eocd, 0u);
+    append_u16_le(eocd, n_entries >= 0xFFFFu ? 0xFFFFu : static_cast<uint16_t>(n_entries));
+    append_u16_le(eocd, n_entries >= 0xFFFFu ? 0xFFFFu : static_cast<uint16_t>(n_entries));
+    append_u32_le(eocd, cd_size >= 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<uint32_t>(cd_size));
+    append_u32_le(eocd, cd_offset >= 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<uint32_t>(cd_offset));
+    append_u16_le(eocd, 0u);
+    if (!tw.write_all(eocd.data(), eocd.size()) || !tw.flush_and_close()) {
+        tw.abort_and_remove();
+        return EIO;
+    }
+
+    // Atomically swap sibling temp archive into place
+    port_.reset();
+    bool replaced = false;
+#ifdef _WIN32
+    const std::wstring wtmp = utf8_to_wide_zip(tmp_path);
+    const std::wstring wdst = utf8_to_wide_zip(backing_utf8_path_);
+    replaced = (::MoveFileExW(wtmp.c_str(), wdst.c_str(),
+                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE);
+    if (!replaced) {
+        ::DeleteFileW(wtmp.c_str());
+    }
+#else
+    replaced = (::rename(tmp_path.c_str(), backing_utf8_path_.c_str()) == 0);
+    if (!replaced) {
+        ::unlink(tmp_path.c_str());
+    }
+#endif
+    port_ = std::make_unique<FileBlockImagePort>(backing_utf8_path_, false);
+    if (!replaced || !port_ || !port_->is_open()) {
+        return EIO;
+    }
+
+    // Refresh node LFH offsets, clear staging buffers & caches
+    for (const auto &wr : cd_recs) {
+        Node &n = nodes_[wr.node_idx];
+        n.lfh_offset = wr.lfh_offset;
+        n.comp_size = wr.comp_size;
+        n.size = wr.uncomp_size;
+        n.crc32 = wr.crc32;
+        n.method = wr.method;
+        n.flags = wr.flags;
+        n.staged = false;
+        n.staged_data.clear();
+        n.staged_data.shrink_to_fit();
+    }
+    for (auto &rt : runtime_) {
+        std::lock_guard<std::mutex> rlk(rt.mu);
+        rt.data_offset_ready = false;
+        rt.data_offset = 0;
+        rt.deflate_reader.reset();
+        rt.zstd_stream.reset();
+    }
+    {
+        std::lock_guard<std::mutex> clk(cache_mu_);
+        while (!small_entry_lru_.empty()) {
+            if (!small_entry_lru_.pop_lru(
+                    [](uint64_t, std::shared_ptr<const std::vector<uint8_t>> &) {})) {
+                break;
+            }
+        }
+        small_cache_bytes_ = 0;
+    }
+    total_uncomp_bytes_ = new_total_uncomp;
+    archive_dirty_ = false;
+    return 0;
+}
 
 void ZipFs::configure_cache(const BackendCacheHints &hints) {
     if (hints.prefer_zero_data_cache || (hints.has_data_cache_mb && hints.data_cache_mb == 0)) {
