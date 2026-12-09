@@ -13,6 +13,7 @@
 #endif
 #include <windows.h>
 #else
+#include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -117,6 +118,42 @@ inline std::wstring utf8_to_wide_zip(const std::string &u8) {
     return out;
 }
 #endif
+
+inline void cleanup_stale_plyfs_tmp_siblings(const std::string &backing_utf8_path) noexcept {
+    if (backing_utf8_path.empty()) return;
+#ifdef _WIN32
+    const std::wstring wbase = utf8_to_wide_zip(backing_utf8_path);
+    if (wbase.empty()) return;
+    const size_t sep = wbase.find_last_of(L"\\/");
+    const std::wstring dir = (sep == std::wstring::npos) ? std::wstring() : wbase.substr(0, sep + 1);
+    const std::wstring pattern = wbase + L".plyfs-tmp.*";
+    WIN32_FIND_DATAW fd{};
+    HANDLE fh = ::FindFirstFileW(pattern.c_str(), &fd);
+    if (fh == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        const std::wstring full = dir + fd.cFileName;
+        // Best-effort: fails safely with sharing violation if still open by another live process.
+        (void)::DeleteFileW(full.c_str());
+    } while (::FindNextFileW(fh, &fd));
+    ::FindClose(fh);
+#else
+    const size_t sep = backing_utf8_path.find_last_of('/');
+    const std::string dir = (sep == std::string::npos) ? std::string(".") : backing_utf8_path.substr(0, sep);
+    const std::string fname = (sep == std::string::npos) ? backing_utf8_path : backing_utf8_path.substr(sep + 1);
+    const std::string prefix = fname + ".plyfs-tmp.";
+    DIR *dp = ::opendir(dir.c_str());
+    if (!dp) return;
+    while (struct dirent *de = ::readdir(dp)) {
+        const std::string name(de->d_name);
+        if (name.size() > prefix.size() && name.compare(0, prefix.size(), prefix) == 0) {
+            const std::string full = (sep == std::string::npos) ? name : (dir + "/" + name);
+            (void)::unlink(full.c_str());
+        }
+    }
+    ::closedir(dp);
+#endif
+}
 
 struct TempFileWriter {
 #ifdef _WIN32
@@ -452,6 +489,7 @@ ZipFs::ZipFs(std::unique_ptr<BlockImagePort> port, ZipFsOptions opts)
         error_ = "ZIP source port is not open";
     }
     if (writable_ && loaded_) {
+        cleanup_stale_plyfs_tmp_siblings(backing_utf8_path_);
         for (auto &n : nodes_) {
             if (n.is_dir) {
                 n.mode = kUnixIfDir | ((n.mode & 0777u) | 0700u);
@@ -1641,7 +1679,13 @@ int ZipFs::commit_archive_locked() {
 
     static std::atomic<uint64_t> g_tmp_seq{1};
     const uint64_t seq = g_tmp_seq.fetch_add(1ULL, std::memory_order_relaxed);
-    const std::string tmp_path = backing_utf8_path_ + ".plyfs-tmp." + std::to_string(seq);
+#ifdef _WIN32
+    const unsigned long pid = static_cast<unsigned long>(::GetCurrentProcessId());
+#else
+    const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+    const std::string tmp_path = backing_utf8_path_ + ".plyfs-tmp." +
+                                 std::to_string(pid) + "." + std::to_string(seq);
 
     TempFileWriter tw;
     if (!tw.open_new(tmp_path)) return EIO;
@@ -1885,8 +1929,18 @@ int ZipFs::commit_archive_locked() {
 #ifdef _WIN32
     const std::wstring wtmp = utf8_to_wide_zip(tmp_path);
     const std::wstring wdst = utf8_to_wide_zip(backing_utf8_path_);
-    replaced = (::MoveFileExW(wtmp.c_str(), wdst.c_str(),
-                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE);
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        if (::MoveFileExW(wtmp.c_str(), wdst.c_str(),
+                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE) {
+            replaced = true;
+            break;
+        }
+        const DWORD err = ::GetLastError();
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) {
+            break;
+        }
+        ::Sleep(static_cast<DWORD>((attempt + 1) * 15));
+    }
     if (!replaced) {
         ::DeleteFileW(wtmp.c_str());
     }
