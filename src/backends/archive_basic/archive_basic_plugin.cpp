@@ -10,6 +10,7 @@
 #include "archive_basic_backend.h"
 #include "../common/block_image_port.h"
 #include "../common/http_range_port.h"
+#include "../common/network_url_auth.h"
 #include "../common/partition_container.h"
 #include "../zip/zip_fs.h"
 
@@ -18,7 +19,7 @@
 #include <string>
 
 static std::unique_ptr<Backend> create_archive_basic_backend(const std::wstring &path) {
-    const bool is_http = unionfs_backends::is_http_url(path);
+    const bool is_http = unionfs_backends::is_remote_network_url(path);
     std::string port_err;
     auto port = unionfs_backends::open_block_container(path, /*readonly=*/true, &port_err);
     if (port && port->is_open() && unionfs_backends::zip_backend::ZipFs::probe_port(*port)) {
