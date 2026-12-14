@@ -545,12 +545,12 @@ public:
 
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         addr.sin_port = 0;
         ::bind(listen_sock_, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr));
         socklen_t alen = sizeof(addr);
         ::getsockname(listen_sock_, reinterpret_cast<sockaddr *>(&addr), &alen);
-        port_ = ::ntohs(addr.sin_port);
+        port_ = ntohs(addr.sin_port);
         ::listen(listen_sock_, 64);
 
         running_ = true;
