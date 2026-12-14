@@ -48,6 +48,9 @@ public:
     int snapshot(const std::wstring &path, const std::wstring &snapshot_name) override;
     int rollback(const std::wstring &path, const std::wstring &snapshot_name) override;
 
+    // --- 快速存在性探测 ---
+    bool path_exists(const std::wstring &path) override;
+
 private:
     /// 将相对路径拼接到根目录后，返回完整 Win32 路径
     std::wstring full_path(const std::wstring &relative) const;

@@ -120,6 +120,22 @@ int NtfsBackend::stat(const std::wstring &path, FileStat *out) {
     return rc;
 }
 
+bool NtfsBackend::path_exists(const std::wstring &path) {
+    const std::wstring fp = full_path(path);
+    const DWORD attrs = GetFileAttributesW(fp.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+            return true;
+        FileStat st{};
+        return stat(path, &st) == 0;
+    }
+    const DWORD err = GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND || err == ERROR_INVALID_NAME)
+        return false;
+    FileStat st{};
+    return stat(path, &st) == 0;
+}
+
 /* ================================================================ */
 /*  open                                                             */
 /* ================================================================ */
