@@ -3307,7 +3307,9 @@ uint64_t HttpRangeBlockImagePort::evict_cache_dir_to_budget(const std::wstring &
         if (::stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
         const uint64_t sz = static_cast<uint64_t>(st.st_size);
         int64_t mt_ns = static_cast<int64_t>(st.st_mtime) * 1000000000LL;
-#ifdef st_mtime
+#if defined(__APPLE__)
+        mt_ns += static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+#elif defined(st_mtime)
         mt_ns += static_cast<int64_t>(st.st_mtim.tv_nsec);
 #endif
         const bool is_bmp = name.size() > 4 && name.compare(name.size() - 4, 4, ".bmp") == 0;
