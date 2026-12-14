@@ -20,7 +20,8 @@
 | **Container** | GPT / MBR Partitions | `common/partition_container` | MIT | Win / Linux / macOS | **Fuzzed** (1M) |
 | **Container** | QEMU QCOW2 | `common/virtual_disk_container` | MIT | Win / Linux / macOS | **Fuzzed** (1M) |
 | **Container** | VHD Fixed & Dynamic | `common/virtual_disk_container` | MIT | Win / Linux / macOS | **Fuzzed** (2×1M) |
-| **Container** | VHDX | `common/virtual_disk_container` | MIT | Win / Linux / macOS | **Fuzzed** (1M) |
+| **Container** | VHDX (read/write 1.0) | `common/virtual_disk_container` | MIT | Win / Linux / macOS | **Fuzzed** (1M) |
+| **Container** | Seekable Zstd (`.zst`) | `common/virtual_disk_container` | MIT | Win / Linux / macOS | Beta |
 | **Container** | Apple UDIF DMG | `common/dmg_container` | MIT | Win / Linux / macOS | **Fuzzed** (1M) |
 | **Container** | Android Sparse Image | `common/android_container` | MIT | Win / Linux / macOS | **Fuzzed** (1M) |
 | **Container** | Android `super` Dynamic | `common/android_container` | MIT | Win / Linux / macOS | **Fuzzed** (1M) |
@@ -39,8 +40,8 @@
 | **Filesystem** | Electron ASAR | `asar` | MIT | Win / Linux / macOS | **Fuzzed** (1M) |
 | **Filesystem** | FAT32 / FAT16 (writable) | `fat` | MIT | Win / Linux / macOS | Beta |
 | **Filesystem** | SquashFS | `squashfs` + `libsquash` | MIT + BSD-2-Clause / Unlicense | Win / Linux / macOS | Beta |
-| **Archive** | Basic ZIP / TAR (+ opt. `libarchive`) | `archive_basic` | MIT | Win / Linux / macOS | Beta |
-| **VCS FS** | Git Tree / Pack | `git-backend` | MIT | Win / Linux | Beta |
+| **Archive** | Writable ZIP / TAR (+ opt. `libarchive`) | `zip` / `archive_basic` | MIT | Win / Linux / macOS | Beta |
+| **VCS FS** | Git Tree / Pack (detached clock + stat priming) | `git-backend` | MIT | Win / Linux | Beta |
 | **Optional GPL** | DwarFS / NTFS / Ext4-rw | `plyfs-plugins-gpl` repo | GPLv2+ / GPLv3 / LGPLv3 | Windows | Beta |
 
 > **Chained mounts work out of the box**: e.g., `HTTPS Range -> QCOW2 -> GPT -> Ext2` or `Compressed DMG -> GPT -> APFS`, unified by `common/posix_image_factory.cpp`.
@@ -70,4 +71,4 @@ Implement `plyfs::PosixFsOps` and wrap with `plyfs::PosixBackendAdapter`; see th
 
 ## Vote on the Wave-2 Roadmap
 
-Should we prioritize **PlyFS Desktop GUI**, **CowGit (zero-copy Agent workspaces)**, **SFTP / SSHFS**, or new filesystems? Join the pinned poll in GitHub Discussions!
+With **CowGit + WinFsp FSMonitor v2 + `.plyenv` DwarFS snapshots**, **Seekable Zstd**, **writable ZIP/VHDX/FAT32**, and **Modern SFTP/SSHFS** shipped in `v0.4.0`, vote in GitHub Discussions on what to prioritize next: **PlyFS Desktop GUI**, **macOS `FSKit`**, **solid-archive (`7z`/`RAR5`) fast random-read**, or additional filesystems!

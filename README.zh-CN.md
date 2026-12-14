@@ -20,7 +20,8 @@
 | **容器** | GPT / MBR 分区表 | `common/partition_container` | MIT | Win / Linux / macOS | **Fuzzed**（1M） |
 | **容器** | QEMU QCOW2 | `common/virtual_disk_container` | MIT | Win / Linux / macOS | **Fuzzed**（1M） |
 | **容器** | VHD Fixed & Dynamic | `common/virtual_disk_container` | MIT | Win / Linux / macOS | **Fuzzed**（2×1M） |
-| **容器** | VHDX | `common/virtual_disk_container` | MIT | Win / Linux / macOS | **Fuzzed**（1M） |
+| **容器** | VHDX（支持 1.0 可写） | `common/virtual_disk_container` | MIT | Win / Linux / macOS | **Fuzzed**（1M） |
+| **容器** | Seekable Zstd（`.zst`） | `common/virtual_disk_container` | MIT | Win / Linux / macOS | Beta |
 | **容器** | Apple UDIF DMG | `common/dmg_container` | MIT | Win / Linux / macOS | **Fuzzed**（1M） |
 | **容器** | Android Sparse 镜像 | `common/android_container` | MIT | Win / Linux / macOS | **Fuzzed**（1M） |
 | **容器** | Android `super` 动态分区 | `common/android_container` | MIT | Win / Linux / macOS | **Fuzzed**（1M） |
@@ -39,8 +40,8 @@
 | **文件系统** | Electron ASAR | `asar` | MIT | Win / Linux / macOS | **Fuzzed**（1M） |
 | **文件系统** | FAT32 / FAT16（可写） | `fat` | MIT | Win / Linux / macOS | Beta |
 | **文件系统** | SquashFS | `squashfs` + `libsquash` | MIT + BSD-2-Clause / Unlicense | Win / Linux / macOS | Beta |
-| **归档** | 基础 ZIP / TAR（可选 `libarchive`） | `archive_basic` | MIT | Win / Linux / macOS | Beta |
-| **扩展后端** | Git 对象/Pack | `git-backend` | MIT | Win / Linux | Beta |
+| **归档** | 可写 ZIP / TAR（可选 `libarchive`） | `zip` / `archive_basic` | MIT | Win / Linux / macOS | Beta |
+| **扩展后端** | Git 对象/Pack（分离头时钟与 stat 预填） | `git-backend` | MIT | Win / Linux | Beta |
 | **扩展合集** | DwarFS / NTFS / Ext4 读写 | `plyfs-plugins-gpl` 仓 | GPLv2+ / GPLv3 / LGPLv3 | Windows | Beta |
 
 > 支持任意多层容器链自动级联解析，例如 `HTTPS Range -> QCOW2 -> GPT -> Ext2` 或 `Compressed DMG -> GPT -> APFS`。
@@ -63,4 +64,4 @@ plyfs mount assets/demo-qcow2-iso.qcow2#part=1 /tmp/plyfs-mnt   # Linux FUSE3
 
 ## 投票决定 Wave-2 优先方向
 
-Wave-2 你最希望优先落地 **PlyFS 桌面端 GUI**、**CowGit（AI Agent 零拷贝工作区）**、**免驱动 SFTP 挂载** 还是更多文件系统支持？欢迎在 GitHub Discussions 置顶投票中参与讨论！
+随着 **CowGit + WinFsp FSMonitor v2 + `.plyenv` DwarFS 依赖快照**、**Seekable Zstd**、**可写 ZIP/VHDX/FAT32** 与 **现代 SFTP/SSHFS** 已在 `v0.4.0` 落地，欢迎在 GitHub Discussions 置顶投票中选择下一波优先特性（**PlyFS 桌面端 GUI**、**macOS `FSKit` 原生挂载**、**固实压缩包高速随机读** 或更多文件系统支持）！
