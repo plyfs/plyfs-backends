@@ -117,9 +117,14 @@ public:
     /// 仅查本地对象头部（type + 解压后 size），不触发获取或整解 blob 内容。
     int stat_object(const std::string &hex_sha, GitObjectType *type, uint64_t *size);
 
+    // Batch hint for detached directory listings. Never fetch missing objects.
+    void prime_packed_stats(const std::vector<GitTreeEntry> &entries);
+
     /// 解析 HEAD → commit SHA（HEAD 文件 / refs/heads/* / packed-refs / detached）。
     /// 每次调用重读 ref 文件（视图切换 = 改 HEAD/ref 即刻生效，零物化）。
-    int resolve_head(std::string *commit_hex);
+    // A detached HEAD's local write time belongs to the same observation
+    // as commit_hex. Symbolic refs have no such checkout time.
+    int resolve_head(std::string *commit_hex, uint64_t *detached_time = nullptr);
 
     /// commit 对象 → 根 tree SHA。
     int commit_tree(const std::string &commit_hex, std::string *tree_hex);
@@ -157,7 +162,8 @@ public:
     /// @return 0 成功；ENOENT；ENOTDIR 中间段是文件；ENOTSUP gitlink；
     ///         EIO/EINVAL 仓库损坏
     int resolve_path(const std::wstring &path, GitPathResult *out,
-                     MissingBlobPolicy policy = MissingBlobPolicy::LocalOnly);
+                     MissingBlobPolicy policy = MissingBlobPolicy::LocalOnly,
+                     uint64_t *detached_time = nullptr);
 
     /// gitlink（子模块，mode 160000）识别：路径命中 gitlink 条目时输出
     /// 其 commit SHA（父仓库记录的版本）。resolve_path 对 gitlink 返回

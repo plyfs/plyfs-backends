@@ -23,5 +23,14 @@ VFSBRIDGE_EXPORT_PLUGIN_ABI()
 
 extern "C" __declspec(dllexport) void vfsbridge_plugin_init() {
     vfsbridge_register_backend(BackendType::GitFs, create_git_backend);
+    BackendDescriptor checkout;
+    checkout.name = "gitfs-detached";
+    checkout.capabilities |= BACKEND_CAP_DYNAMIC_METADATA;
+    checkout.creator = [](const std::wstring &path) -> std::unique_ptr<Backend> {
+        auto backend = std::make_unique<GitBackend>(path, true);
+        if (!backend->is_loaded()) return nullptr;
+        return backend;
+    };
+    vfsbridge_register_backend_desc(checkout);
     fprintf(stderr, "[Git] plugin registered (git repository backend)\n");
 }

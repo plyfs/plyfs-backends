@@ -822,6 +822,27 @@ void GitObjectStore::stat_cache_put(const std::string &sha, GitObjectType type,
     sh.map[sha] = {type, size};
 }
 
+void GitObjectStore::prime_packed_stats(const std::vector<GitTreeEntry> &entries) {
+    if (!packs_ || entries.size() < 32) return;
+
+    // A packed checkout can otherwise issue one failed CreateFile per blob.
+    // Check the loose fanout once per batch, never cache absence across HEAD
+    // changes. If any bucket exists, retain the normal loose-first lookup.
+    std::error_code ec;
+    std::filesystem::directory_iterator it(common_dir_ + L"\\objects", ec), end;
+    for (; !ec && it != end; it.increment(ec)) {
+        if (it->path().filename().native().size() == 2) return;
+    }
+    if (ec) return;
+    for (const auto &entry : entries) {
+        if (entry.is_dir() || entry.is_gitlink()) continue;
+        GitObjectType type;
+        uint64_t size;
+        if (packs_->stat(entry.sha_hex, &type, &size) == 0)
+            stat_cache_put(entry.sha_hex, type, size);
+    }
+}
+
 int GitObjectStore::stat_object(const std::string &hex_sha, GitObjectType *type,
                                 uint64_t *size) {
     std::string sha = lower_hex(hex_sha);
@@ -905,7 +926,8 @@ int GitObjectStore::stat_object(const std::string &hex_sha, GitObjectType *type,
     return 0;
 }
 
-int GitObjectStore::resolve_head(std::string *commit_hex) {
+int GitObjectStore::resolve_head(std::string *commit_hex, uint64_t *detached_time) {
+    if (detached_time) *detached_time = 0;
     auto stamp_of = [](const std::wstring &p) -> FileStamp {
         WIN32_FILE_ATTRIBUTE_DATA fad{};
         if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad) ||
@@ -925,6 +947,7 @@ int GitObjectStore::resolve_head(std::string *commit_hex) {
         std::lock_guard<std::mutex> lk(head_cache_mutex_);
         if (head_cache_valid_ && cur_head_stamp.exists && cur_head_stamp == head_file_stamp_) {
             if (head_ref_path_.empty()) {
+                if (detached_time) *detached_time = cur_head_stamp.mtime;
                 *commit_hex = head_cached_commit_;
                 return 0;
             }
@@ -1017,6 +1040,7 @@ int GitObjectStore::resolve_head(std::string *commit_hex) {
             head_uses_packed_ = false;
             head_cached_commit_ = resolved;
         }
+        if (detached_time) *detached_time = cur_head_stamp.mtime;
         *commit_hex = resolved;
         return 0;
     }
@@ -1151,11 +1175,14 @@ int GitObjectStore::read_tree_indexed(const std::string &tree_sha,
         if (nl + 21 > content.size())
             return EIO;
         const uint8_t *raw = content.data() + nl + 1;
-        char hex[41];
-        for (int i = 0; i < 20; i++)
-            std::snprintf(hex + i * 2, 3, "%02x", raw[i]);
+        constexpr char digits[] = "0123456789abcdef";
+        std::string hex(40, '0');
+        for (size_t i = 0; i < 20; ++i) {
+            hex[2 * i] = digits[raw[i] >> 4];
+            hex[2 * i + 1] = digits[raw[i] & 15];
+        }
         est_bytes += sizeof(GitTreeEntry) + name.size() + 64u;
-        parsed->push_back(GitTreeEntry{mode, std::move(name), std::string(hex, 40)});
+        parsed->push_back(GitTreeEntry{mode, std::move(name), std::move(hex)});
         pos = nl + 21;
     }
 
@@ -1332,9 +1359,9 @@ int GitObjectStore::diff_trees(const std::string &tree_a, const std::string &tre
 }
 
 int GitObjectStore::resolve_path(const std::wstring &path, GitPathResult *out,
-                                  MissingBlobPolicy policy) {
+                                  MissingBlobPolicy policy, uint64_t *detached_time) {
     std::string commit;
-    int rc = resolve_head(&commit);
+    int rc = resolve_head(&commit, detached_time);
     if (rc != 0)
         return rc;
     std::string root_tree;

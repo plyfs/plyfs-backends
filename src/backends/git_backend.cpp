@@ -51,7 +51,8 @@ void collect_deleted_recursive(const std::wstring &dir, const std::wstring &rel,
 
 } // namespace
 
-GitBackend::GitBackend(const std::wstring &repo_path) {
+GitBackend::GitBackend(const std::wstring &repo_path, bool use_checkout_time)
+    : use_checkout_time_(use_checkout_time) {
     store_ = gitfs::GitObjectStore::open(repo_path);
     loaded_ = store_ && store_->is_loaded();
     // D1：mtime = 挂载时系统时间快照（一次 checkout 的写入时刻语义）
@@ -99,7 +100,9 @@ int GitBackend::stat(const std::wstring &path, FileStat *out) {
     if (is_deleted(path))   // 虚拟删除登记：内容源不再提供该路径
         return ENOENT;
     gitfs::GitPathResult r;
-    int rc = store_->resolve_path(path, &r, gitfs::MissingBlobPolicy::FetchForAccess);
+    uint64_t checkout = 0;
+    int rc = store_->resolve_path(path, &r, gitfs::MissingBlobPolicy::FetchForAccess,
+                                  use_checkout_time_ ? &checkout : nullptr);
     if (rc == ENOTSUP) {
         std::string sha;
         if (store_->gitlink_sha(path, &sha) == 0) {
@@ -111,9 +114,10 @@ int GitBackend::stat(const std::wstring &path, FileStat *out) {
         return rc;
     out->file_size = r.is_dir ? 0 : r.size;
     out->alloc_size = out->file_size;
-    out->creation_time = mount_time_;
+    const auto stamp = checkout && !r.is_dir ? checkout : mount_time_;
+    out->creation_time = stamp;
     out->last_access_time = mount_time_;
-    out->last_write_time = mount_time_;
+    out->last_write_time = stamp;
     out->attributes = r.is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
     out->is_directory = r.is_dir;
     return 0;
@@ -173,7 +177,9 @@ int GitBackend::readdir(const std::wstring &path, std::vector<DirEntry> *out) {
     if (!loaded_)
         return EIO;
     gitfs::GitPathResult r;
-    int rc = store_->resolve_path(path, &r);
+    uint64_t checkout = 0;
+    int rc = store_->resolve_path(path, &r, gitfs::MissingBlobPolicy::LocalOnly,
+                                  use_checkout_time_ ? &checkout : nullptr);
     if (rc == ENOTSUP) {
         // D4'：gitlink 路径 = 空目录（子模块内部不可见，由 submodule update
         // 实体化后接管）
@@ -188,6 +194,9 @@ int GitBackend::readdir(const std::wstring &path, std::vector<DirEntry> *out) {
     if (!r.is_dir)
         return ENOTDIR;
     std::string cache_key = r.sha_hex;
+    // A new HEAD may reuse the very same subtree. Never return timestamps
+    // cached for the previous checkout with that tree's directory entries.
+    if (checkout) cache_key += ":" + std::to_string(checkout);
     if (!deleted_paths_.empty()) {
         cache_key.push_back('\0');
         cache_key += gitfs::wide_to_utf8(normalize_rel_path(path));
@@ -206,6 +215,8 @@ int GitBackend::readdir(const std::wstring &path, std::vector<DirEntry> *out) {
     if (rc != 0)
         return rc;
     const auto &entries = *entries_ptr;
+    if (use_checkout_time_ && deleted_paths_.empty())
+        store_->prime_packed_stats(entries);
 
     auto built = std::make_shared<std::vector<DirEntry>>();
     built->reserve(entries.size());
@@ -225,6 +236,7 @@ int GitBackend::readdir(const std::wstring &path, std::vector<DirEntry> *out) {
             de.file_size = 0;
         } else {
             de.attributes = FILE_ATTRIBUTE_NORMAL;
+            if (checkout) de.creation_time = de.last_write_time = checkout;
             // D4：gitlink 的条目 SHA 指向子模块 commit，通常不在本仓库对象库，
             // stat_object 失败时 size 留 0（readdir 仍列出条目）
             gitfs::GitObjectType t;

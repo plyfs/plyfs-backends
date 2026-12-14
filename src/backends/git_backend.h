@@ -29,7 +29,7 @@
 
 class GitBackend : public Backend {
 public:
-    explicit GitBackend(const std::wstring &repo_path);
+    explicit GitBackend(const std::wstring &repo_path, bool use_checkout_time = false);
     ~GitBackend() override = default;
 
     // --- Backend 接口实现 ---
@@ -75,6 +75,9 @@ private:
     std::unique_ptr<gitfs::GitObjectStore> store_;
     bool loaded_ = false;
     uint64_t mount_time_ = 0;   // D1：挂载时系统时间快照（FILETIME 100ns/1601）
+    // CowGit's fresh detached lower can date files from the local checkout
+    // rather than the later mount. No commit author/committer dates are used.
+    bool use_checkout_time_ = false;
     std::set<std::wstring> deleted_paths_;
 
     static constexpr size_t kDirCacheMax = 16384u;
